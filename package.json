@@ -11,6 +11,7 @@
     "scraper": "python -m scraper.main",
     "scraper:setup": "pip install -r scraper/requirements.txt && python -c \"from scrapling.fetchers import StealthyFetcher; print('Scrapling ready')\"",
     "build": "vite build",
+    "test": "node --test tests/*.test.js",
     "start": "concurrently \"npm run server\" \"npm run client\""
   },
   "dependencies": {
