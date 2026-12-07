@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 
 // Prevent server.js from binding TCP port 3001 when imported in unit tests.
 process.env.BLOG_STUDIO_NO_LISTEN = '1';
 
 import {
     resolveOutputStyle,
+    normalizeHtmlEntities,
+    escapeHtmlAttr,
     stripDashesFromText,
     stripDashesInHtml,
     extractAstroTitle,
@@ -29,6 +34,7 @@ import {
     linkAnchorInParagraphs,
     insertNetworkLinks,
     generateBlogCore,
+    slugify,
 } from '../server/server.js';
 
 // Helper: minimal valid 24-byte PNG header with explicit width x height
@@ -853,4 +859,596 @@ test('generateBlogCore in OUTPUT_STYLE=astro mode skips WP media upload, sanitiz
             else process.env[k] = v;
         }
     }
+});
+
+test('H1 + H2 + M1 + L1 security regressions: parse5 allowlist emitter blocks tag reassembly, nested scheme encoding, custom tags, and end-tag attrs', () => {
+    const runFullAstroSanitizePipeline = (rawHtml, allowedUrls = ['https://learning.sap.com/docs']) => {
+        let out = sanitizeArticleLinks(rawHtml, { siteUrl: null, allowedUrls });
+        out = stripDashesInHtml(sanitizeAstroHtml(out));
+        out = stripDashesInHtml(sanitizeAstroHtml(out));
+        return out;
+    };
+
+    // H1: stripped/unwrapped tag reassembly payloads (single pass and full 2-pass generateBlogCore pipeline)
+    const h1Payloads = [
+        '<p>a</p><scr<div>ipt>alert(1)</scr<div>ipt>',
+        '<p>x<im<a></a>g src=x one<a></a>rror=alert(1)></p>',
+        '<p>a</p><scr<<a></a>a></a>ipt>alert(1)</scr<<a></a>a></a>ipt>',
+        '<scr<h1>drop</h1>ipt>alert(1)</scr<h1>drop</h1>ipt>',
+        '<<script>script>alert(1)</script>',
+        '<svg onload="alert(1)"><p><script>alert(1)</script>safe</p></svg>',
+        '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></table></mtext></math>',
+        '<template><script>alert(1)</script><div style="color:red">hidden</div></template><p>ok</p>',
+    ];
+
+    for (const payload of h1Payloads) {
+        const singlePass = sanitizeAstroHtml(payload);
+        const doublePass = sanitizeAstroHtml(singlePass);
+        const piped = runFullAstroSanitizePipeline(payload);
+
+        assert.equal(singlePass, doublePass, `Expected sanitizeAstroHtml to be idempotent on: ${payload}`);
+        assert.doesNotMatch(singlePass, /<(?:script|img|svg|math|style|template|div|h1)\b/i);
+        assert.doesNotMatch(singlePass, /<[^>]+(?:\bon[a-z]+\s*=|\bstyle\s*=)/i);
+        assert.doesNotMatch(piped, /<(?:script|img|svg|math|style|template|div|h1)\b/i);
+        assert.doesNotMatch(piped, /<[^>]+(?:\bon[a-z]+\s*=|\bstyle\s*=)/i);
+        assert.equal(checkAstroContent({ html: singlePass }).ok, true, JSON.stringify(checkAstroContent({ html: singlePass })));
+        assert.equal(checkAstroContent({ html: piped }).ok, true, JSON.stringify(checkAstroContent({ html: piped })));
+    }
+
+    // H2: &amp;-encoded javascript:, multi-encoded unquoted hrefs, non-ASCII whitespace (\u00A0 \u000B \u000C \u0085),
+    // uppercase, entity-encoded schemes, and strict scheme allowlisting (https:, /, #, mailto:).
+    const unsafeHrefPayloads = [
+        '<p><a href=&amp;#106;avascript:alert(1)>x</a></p>',
+        '<p><a href=&amp;amp;#106;avascript:alert(1)>x</a></p>',
+        '<p><a href="&amp;amp;amp;#x6A;avascript&amp;colon;alert(1)">x</a></p>',
+        '<p><a href="&amp;#0000106&amp;#x61;vascript&amp;#58alert(1)">x</a></p>',
+        '<p><a href="\u00A0javascript:alert(1)">x</a></p>',
+        '<p><a href="\u000Bjavascript:alert(1)">x</a></p>',
+        '<p><a href="\u000Cjavascript:alert(1)">x</a></p>',
+        '<p><a href="\u0085javascript:alert(1)">x</a></p>',
+        '<p><a href="java\u000B\u000C\u00A0\u0085script:alert(1)">x</a></p>',
+        '<p><a href="&nbsp;&#11;&#12;&#133;JAVASCRIPT&COLON;alert(1)">x</a></p>',
+        '<p><a href="JAVASCRIPT:alert(1)">x</a></p>',
+        '<p><a href="VBSCRIPT:msgbox(1)">x</a></p>',
+        '<p><a href="data:text/html,<script>alert(1)</script>">x</a></p>',
+        '<p><a href="data:image/png;base64,AAAA">x</a></p>',
+        '<p><a href="http://learning.sap.com/insecure">x</a></p>',
+        '<p><a href="//evil.example/protocol-relative">x</a></p>',
+        '<p><a href="/\\evil.example/backslash-relative">x</a></p>',
+    ];
+
+    for (const payload of unsafeHrefPayloads) {
+        const rawCheck = checkAstroContent({ html: payload });
+        assert.ok(
+            rawCheck.flags.some(f => f.code === 'unsafe_html'),
+            `Expected checkAstroContent to flag unsafe URL in: ${payload}`,
+        );
+
+        const single = sanitizeAstroHtml(payload);
+        const piped = runFullAstroSanitizePipeline(payload);
+        assert.equal(single, '<p>x</p>', `Expected unsafe <a> to unwrap cleanly for: ${payload}`);
+        assert.equal(piped, '<p>x</p>', `Expected full pipeline to unwrap unsafe <a> for: ${payload}`);
+        assert.equal(checkAstroContent({ html: single }).ok, true);
+    }
+
+    // Unsafe <img src> schemes (including SVG data URI, http:, javascript:) are dropped completely
+    const unsafeImgHtml = [
+        '<p>',
+        '<img src="javascript:alert(1)" alt="bad" />',
+        '<img src="&amp;#106;avascript:alert(1)" alt="bad2" />',
+        '<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+" alt="svg" />',
+        '<img src="http://insecure.example/img.png" alt="http" />',
+        '<img src="//evil.example/img.png" alt="proto" />',
+        'keep</p>',
+    ].join('');
+    assert.equal(sanitizeAstroHtml(unsafeImgHtml), '<p>keep</p>');
+
+    // Allowed URL schemes (https:, relative /, #, mailto:), uppercase tags/attrs, entity-encoded https:, and full & escaping
+    const allowedSchemesHtml = [
+        '<P ID="sec-1" STYLE="color:red">',
+        '<A HREF="&#104;&#116;&#116;&#112;&#115;&#58;//learning.sap.com/docs?a=1&amp;b=2" REL="noopener">SAP &amp; Docs</A> ',
+        '<A HREF="HTTPS://LEARNING.SAP.COM/Guide?x=1&amp;lt=2">Upper HTTPS</A> ',
+        '<A HREF="/resources/sap-business-one-vs-netsuite/" TARGET="_blank" REL="noopener">Guide</A> ',
+        '<A HREF="#sec-1">Jump</A> ',
+        '<A HREF="MAILTO:info@celeritech.biz">Email</A>',
+        '</P>',
+    ].join('');
+    const cleanAllowed = sanitizeAstroHtml(allowedSchemesHtml);
+    assert.equal(
+        cleanAllowed,
+        '<p id="sec-1">' +
+            '<a href="https://learning.sap.com/docs?a=1&amp;b=2" rel="noopener">SAP &amp; Docs</a> ' +
+            '<a href="HTTPS://LEARNING.SAP.COM/Guide?x=1&amp;lt=2">Upper HTTPS</a> ' +
+            '<a href="/resources/sap-business-one-vs-netsuite/">Guide</a> ' +
+            '<a href="#sec-1">Jump</a> ' +
+            '<a href="MAILTO:info@celeritech.biz">Email</a>' +
+            '</p>',
+    );
+    assert.equal(checkAstroContent({ html: cleanAllowed }).ok, true);
+    // escapeHtmlAttr always escapes every '&', never leaving numeric/named entities unescaped
+    assert.equal(escapeHtmlAttr('&#106;avascript:alert(1) & "quoted"'), '&amp;#106;avascript:alert(1) &amp; &quot;quoted&quot;');
+
+    // M1: custom, hyphenated, and namespaced tags are flagged by raw checkAstroContent and unwrapped by sanitizeAstroHtml
+    const m1Custom = '<p><x-foo onmouseover="alert(1)" style="color:red">hi</x-foo></p>';
+    const m1Check = checkAstroContent({ html: m1Custom });
+    assert.equal(m1Check.ok, false);
+    assert.ok(m1Check.flags.some(f => f.code === 'inline_style'));
+    assert.ok(m1Check.flags.some(f => f.code === 'unsafe_html'));
+    assert.equal(sanitizeAstroHtml(m1Custom), '<p>hi</p>');
+    assert.equal(runFullAstroSanitizePipeline(m1Custom), '<p>hi</p>');
+
+    const m1Namespaced = '<p><o:p onclick="alert(1)" style="color:red">word</o:p><my-widget-2 data-x="1"><strong>ok</strong></my-widget-2></p>';
+    assert.equal(sanitizeAstroHtml(m1Namespaced), '<p>word<strong>ok</strong></p>');
+    assert.equal(checkAstroContent({ html: sanitizeAstroHtml(m1Namespaced) }).ok, true);
+
+    // L1: end-tag attributes are flagged on raw input and stripped cleanly by the AST emitter
+    const l1EndTag = '<p>hi</p style="color:red" onclick="x">';
+    const l1RawCheck = checkAstroContent({ html: l1EndTag });
+    assert.equal(l1RawCheck.ok, false);
+    assert.ok(l1RawCheck.flags.some(f => f.code === 'inline_style'));
+    assert.ok(l1RawCheck.flags.some(f => f.code === 'unsafe_html'));
+    assert.equal(sanitizeAstroHtml(l1EndTag), '<p>hi</p>');
+    assert.equal(checkAstroContent({ html: sanitizeAstroHtml(l1EndTag) }).ok, true);
+});
+
+test('M2 entity normalization: numeric, named, and WHATWG cp1252 (0x80-0x9F) dash entities with and without semicolons are normalized across stripper, post-check, and astro buildImageAlt', () => {
+    const requiredEntities = [
+        { entity: '&#150;', expectedChar: '\u2013' },
+        { entity: '&#151;', expectedChar: '\u2014' },
+        { entity: '&#x96;', expectedChar: '\u2013' },
+        { entity: '&#x97;', expectedChar: '\u2014' },
+        { entity: '&#8211;', expectedChar: '\u2013' },
+        { entity: '&#8212;', expectedChar: '\u2014' },
+        { entity: '&ndash;', expectedChar: '\u2013' },
+        { entity: '&mdash;', expectedChar: '\u2014' },
+        // Semicolon-less, zero-padded, uppercase, horbar, and Unicode dash glyph variants from review
+        { entity: '&#150', expectedChar: '\u2013' },
+        { entity: '&#151', expectedChar: '\u2014' },
+        { entity: '&#x96', expectedChar: '\u2013' },
+        { entity: '&#x97', expectedChar: '\u2014' },
+        { entity: '&#8211', expectedChar: '\u2013' },
+        { entity: '&#8212', expectedChar: '\u2014' },
+        { entity: '&#08212;', expectedChar: '\u2014' },
+        { entity: '&#00150', expectedChar: '\u2013' },
+        { entity: '&#X97;', expectedChar: '\u2014' },
+        { entity: '&ndash', expectedChar: '\u2013' },
+        { entity: '&mdash', expectedChar: '\u2014' },
+        { entity: '&NDASH;', expectedChar: '\u2013' },
+        { entity: '&MDASH', expectedChar: '\u2014' },
+        { entity: '&horbar;', expectedChar: '\u2015' },
+        { entity: '&horbar', expectedChar: '\u2015' },
+        { entity: '\u2E3A', expectedChar: '\u2E3A' },
+        { entity: '\u2E3B', expectedChar: '\u2E3B' },
+        { entity: '\uFE58', expectedChar: '\uFE58' },
+        { entity: '\u2012', expectedChar: '\u2012' },
+        { entity: '\u2212', expectedChar: '\u2212' },
+        { entity: '\uFF0D', expectedChar: '\uFF0D' },
+    ];
+
+    for (const { entity, expectedChar } of requiredEntities) {
+        // 1. Direct entity normalization check (including cp1252 0x80-0x9F remap)
+        assert.equal(normalizeHtmlEntities(`A ${entity} B`), `A ${expectedChar} B`, `normalizeHtmlEntities failed for ${entity}`);
+
+        // 2. Post-check flags raw entity/glyph in HTML body, metadata, and image alt
+        const rawHtml = `<p>Scope ${entity} driver</p>`;
+        const bodyCheck = checkAstroContent({ html: rawHtml });
+        assert.ok(
+            bodyCheck.flags.some(f => f.code === 'dashes'),
+            `Expected checkAstroContent body check to flag "${entity}"`,
+        );
+
+        const metaCheck = checkAstroContent({ html: '<p>Clean.</p>', metaDescription: `Summary ${entity} detail` });
+        assert.ok(
+            metaCheck.flags.some(f => f.code === 'dashes'),
+            `Expected checkAstroContent meta check to flag "${entity}"`,
+        );
+
+        const altCheck = checkAstroContent({ html: `<p><img src="/media/a.webp" alt="Receipt ${entity} scan" width="1280" height="720" /></p>` });
+        assert.ok(
+            altCheck.flags.some(f => f.code === 'dashes'),
+            `Expected checkAstroContent alt check to flag "${entity}"`,
+        );
+
+        // 3. stripDashesFromText and stripDashesInHtml eliminate the entity/glyph cleanly
+        const strippedText = stripDashesFromText(`Scope ${entity} driver`);
+        assert.equal(strippedText, 'Scope, driver', `stripDashesFromText failed for ${entity}`);
+
+        const strippedHtml = stripDashesInHtml(`<p>Scope ${entity} driver</p><img src="/media/a.webp" alt="Lot ${entity} FEFO" width="1280" height="720" />`);
+        assert.equal(
+            strippedHtml,
+            '<p>Scope, driver</p><img src="/media/a.webp" alt="Lot, FEFO" width="1280" height="720" />',
+            `stripDashesInHtml failed for ${entity}`,
+        );
+        assert.equal(checkAstroContent({ html: strippedHtml }).ok, true, `Post-check failed after stripping ${entity}`);
+
+        // 4. buildImageAlt (astro branch only) normalizes cp1252/numeric/named entities with zero C1 control chars or leftover entity text
+        const astroAlt = buildImageAlt(
+            `Warehouse ${entity} receiving`,
+            { url: '/media/a.webp', alt: '' },
+            0,
+            `SAP ${entity} B1`,
+            { outputStyle: 'astro' },
+        );
+        assert.equal(astroAlt, 'Warehouse, receiving: SAP, B1', `buildImageAlt astro failed for ${entity}`);
+        assert.doesNotMatch(astroAlt, /[\u0080-\u009F&]/);
+    }
+
+    // WHATWG cp1252 non-dash sanity (e.g. &#128; -> €, &#147;/&#148; -> curly quotes, &#133; -> …)
+    assert.equal(normalizeHtmlEntities('&#128;100 &#147;ERP&#148;&#133;'), '€100 “ERP”…');
+
+    // Verify stripDashesInHtml never unescapes &lt;script&gt; back into active HTML tags
+    const escapedScriptWithDash = '<p>Escaped &lt;script&gt;alert(1)&lt;/script&gt; &#151; safe &amp; clean</p>';
+    const afterStrip = stripDashesInHtml(escapedScriptWithDash);
+    assert.equal(afterStrip, '<p>Escaped &lt;script&gt;alert(1)&lt;/script&gt;, safe &amp; clean</p>');
+    assert.equal(checkAstroContent({ html: afterStrip }).ok, true);
+});
+
+test('L2 + L3 regressions: stripDashesInHtml preserves <code> and <pre> untouched, and fetchAstroLinkCatalog ignores generic GITHUB_* env vars', async () => {
+    // L2: <code> and <pre> contents must not have CLI flags, double hyphens, or dashes rewritten
+    const htmlWithCode = [
+        '<p>Run <code>npm --force</code> — or <code>git log --oneline - 5</code> - before deploying.</p>',
+        '<pre><code>curl --retry 3 --max-time 10 -X GET https://api.example.com/v1\n# flag --dry-run — keep verbatim</code></pre>',
+    ].join('\n');
+
+    const cleaned = stripDashesInHtml(sanitizeAstroHtml(htmlWithCode));
+    assert.match(cleaned, /<code>npm --force<\/code>, or <code>git log --oneline - 5<\/code>, before deploying\./);
+    assert.match(cleaned, /<pre><code>curl --retry 3 --max-time 10 -X GET https:\/\/api\.example\.com\/v1\n# flag --dry-run — keep verbatim<\/code><\/pre>/);
+    assert.equal(checkAstroContent({ html: cleaned }).ok, true, JSON.stringify(checkAstroContent({ html: cleaned })));
+
+    // L3: fetchAstroLinkCatalog uses only ASTRO_GITHUB_* env vars (or hard-coded defaults), never generic GITHUB_*
+    clearAstroCatalogCache();
+    const prevEnv = {
+        ASTRO_GITHUB_REPO: process.env.ASTRO_GITHUB_REPO,
+        ASTRO_GITHUB_REF: process.env.ASTRO_GITHUB_REF,
+        ASTRO_GITHUB_TOKEN: process.env.ASTRO_GITHUB_TOKEN,
+        GITHUB_REPO: process.env.GITHUB_REPO,
+        GITHUB_REF_NAME: process.env.GITHUB_REF_NAME,
+        GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    };
+    delete process.env.ASTRO_GITHUB_REPO;
+    delete process.env.ASTRO_GITHUB_REF;
+    delete process.env.ASTRO_GITHUB_TOKEN;
+    process.env.GITHUB_REPO = 'wrong-owner/wrong-repo';
+    process.env.GITHUB_REF_NAME = 'wrong-branch';
+    process.env.GITHUB_TOKEN = 'wrong-generic-token';
+
+    try {
+        const seenRequests = [];
+        await fetchAstroLinkCatalog({
+            forceRefresh: true,
+            fetchFn: async (url, init = {}) => {
+                seenRequests.push({ url, headers: init.headers || {} });
+                return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+            },
+        });
+        assert.ok(seenRequests.length > 0);
+        for (const req of seenRequests) {
+            assert.match(req.url, /\/repos\/edorfanini00\/celeritech-website-remake\/contents\//);
+            assert.match(req.url, /[?&]ref=main\b/);
+            assert.equal(req.headers.Authorization, undefined);
+        }
+    } finally {
+        clearAstroCatalogCache();
+        for (const [k, v] of Object.entries(prevEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    }
+});
+
+// ─── WP-Mode Differential Harness Against origin/main (a96572c) ──────────────
+function loadMainA96572cReferenceFunctions() {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    let mainServerSrc = null;
+    try {
+        mainServerSrc = execFileSync('git', ['show', 'a96572c:server/server.js'], {
+            cwd: repoRoot,
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+        });
+    } catch {
+        mainServerSrc = null;
+    }
+
+    if (mainServerSrc) {
+        const normalizedMainSrc = mainServerSrc.replace(/\r\n/g, '\n');
+        const extractBlock = (signature, endMarker) => {
+            const start = normalizedMainSrc.indexOf(signature);
+            assert.notEqual(start, -1, `Could not find "${signature}" in a96572c:server/server.js`);
+            const end = normalizedMainSrc.indexOf(endMarker, start);
+            assert.notEqual(end, -1, `Could not find end marker "${endMarker}" after "${signature}" in a96572c:server/server.js`);
+            return normalizedMainSrc.slice(start, end).trim();
+        };
+
+        const injectSrc = extractBlock(
+            'function injectImagesIntoBlogHtml(',
+            'async function uploadImageToWordPress(',
+        );
+        const slugifyAndSeoSrc = extractBlock(
+            'function slugify(str)',
+            'async function fetchWordPressPosts(',
+        );
+        const linkAnchorSrc = extractBlock(
+            'function linkAnchorInParagraphs(html, anchor, url)',
+            'async function insertNetworkLinks(',
+        );
+
+        // Extract inline buildAlt directly from a96572c's injectImagesIntoBlogHtml body
+        const buildAltMatch = injectSrc.match(/const kp = [^\n]+;\s*(?:\/\/[^\n]*\n\s*)*const buildAlt = \([\s\S]*?\n    \};/);
+        assert.ok(buildAltMatch, 'Could not extract inline buildAlt from a96572c injectImagesIntoBlogHtml');
+
+        const factory = new Function(
+            'silentConsole',
+            `
+            const console = silentConsole;
+            ${injectSrc}
+            ${slugifyAndSeoSrc}
+            ${linkAnchorSrc}
+            function buildAltMain(sectionTitle, image, index, focusKeyphrase = '') {
+                ${buildAltMatch[0]}
+                return buildAlt(sectionTitle, image, index);
+            }
+            return { injectImagesIntoBlogHtml, slugify, parseSeoMeta, linkAnchorInParagraphs, buildAltMain };
+            `,
+        );
+        return factory({ log() {}, warn() {}, error() {} });
+    }
+
+    // Pinned byte-for-byte fallback snapshot of a96572c if running in a shallow clone without git history
+    function slugifyMain(str) {
+        return String(str || '')
+            .toLowerCase()
+            .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+            .replace(/<[^>]+>/g, '')
+            .replace(/[^a-z0-9\s-]/g, '')
+            .trim()
+            .replace(/\s+/g, '-')
+            .replace(/-+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 75)
+            .replace(/-+$/g, '');
+    }
+    function buildAltMain(sectionTitle, image, index, focusKeyphrase = '') {
+        const kp = (focusKeyphrase || '').replace(/"/g, '').trim();
+        const base = (sectionTitle || image.alt || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
+        const wantKp = kp && index % 2 === 0;
+        if (!wantKp) return base || `Blog image ${index + 1}`;
+        if (!base) return index === 0 ? kp : `${kp} — illustration ${index + 1}`;
+        return base.toLowerCase().includes(kp.toLowerCase()) ? base : `${base} — ${kp}`;
+    }
+    function injectImagesMain(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase = '') {
+        if (!uploadedImages.length) return htmlContent;
+        const imgStyle = 'width:100%;height:auto;margin:32px 0 24px;display:block;border-radius:12px;';
+        const buildImgTag = (image, sectionTitle, index) =>
+            `\n<img src="${image.url}" alt="${buildAltMain(sectionTitle, image, index, focusKeyphrase)}" style="${imgStyle}" />\n`;
+        if (h2Matches.length > 0) {
+            const insertionPoints = [];
+            for (let i = 0; i < Math.min(uploadedImages.length, h2Matches.length); i++) {
+                const h2End = h2Matches[i].index + h2Matches[i][0].length;
+                insertionPoints.push({ position: h2End, image: uploadedImages[i], sectionTitle: sectionTitles[i], index: i });
+            }
+            let updatedHtml = htmlContent;
+            for (let i = insertionPoints.length - 1; i >= 0; i--) {
+                const { position, image, sectionTitle, index } = insertionPoints[i];
+                updatedHtml = updatedHtml.slice(0, position) + buildImgTag(image, sectionTitle, index) + updatedHtml.slice(position);
+            }
+            return updatedHtml;
+        }
+        const unusedImages = uploadedImages.slice();
+        let updatedHtml = htmlContent;
+        const h1Match = updatedHtml.match(/<h1[^>]*>[\s\S]*?<\/h1>/i);
+        if (h1Match) {
+            const insertPos = h1Match.index + h1Match[0].length;
+            const imgTags = unusedImages.map((image, index) => buildImgTag(image, sectionTitles[index], index)).join('');
+            return updatedHtml.slice(0, insertPos) + imgTags + updatedHtml.slice(insertPos);
+        }
+        const divMatch = updatedHtml.match(/<div[^>]*>/i);
+        if (divMatch) {
+            const insertPos = divMatch.index + divMatch[0].length;
+            const imgTags = unusedImages.map((image, index) => buildImgTag(image, sectionTitles[index], index)).join('');
+            return updatedHtml.slice(0, insertPos) + imgTags + updatedHtml.slice(insertPos);
+        }
+        const imgTags = unusedImages.map((image, index) => buildImgTag(image, sectionTitles[index], index)).join('');
+        return updatedHtml + imgTags;
+    }
+    function parseSeoMetaMain(content, fallbackKeyphrase = '') {
+        let seoTitle = content.match(/<!--\s*SEO_TITLE:\s*(.+?)\s*-->/)?.[1] || '';
+        let metaDesc = content.match(/<!--\s*META_DESC:\s*(.+?)\s*-->/)?.[1] || '';
+        const seoKeywords = content.match(/<!--\s*SEO_KEYWORDS:\s*(.+?)\s*-->/)?.[1]?.split(',').map(k => k.trim()).filter(Boolean) || [];
+        const focusKeyphrase = (content.match(/<!--\s*FOCUS_KEYPHRASE:\s*(.+?)\s*-->/)?.[1] || seoKeywords[0] || fallbackKeyphrase || '').trim();
+        const rawSlug = content.match(/<!--\s*SLUG:\s*(.+?)\s*-->/)?.[1] || '';
+        const slug = slugifyMain(rawSlug || focusKeyphrase);
+        if (seoTitle.length > 60) {
+            seoTitle = seoTitle.slice(0, 60);
+            const lastSpace = seoTitle.lastIndexOf(' ');
+            if (lastSpace > 40) seoTitle = seoTitle.slice(0, lastSpace);
+            seoTitle = seoTitle.replace(/[\s,;:.\-—|]+$/, '');
+        }
+        if (metaDesc.length > 155) {
+            metaDesc = metaDesc.slice(0, 155);
+            const lastSpace = metaDesc.lastIndexOf(' ');
+            if (lastSpace > 120) metaDesc = metaDesc.slice(0, lastSpace);
+            metaDesc = metaDesc.replace(/[\s,;:.\-]+$/, '');
+        }
+        return { seoTitle, metaDesc, seoKeywords, focusKeyphrase, slug };
+    }
+    function linkAnchorMain(html, anchor, url) {
+        let done = false;
+        const out = html.replace(/<p\b[^>]*>[\s\S]*?<\/p>/gi, (para) => {
+            if (done) return para;
+            const idx = para.toLowerCase().indexOf(anchor.toLowerCase());
+            if (idx === -1) return para;
+            const before = para.slice(0, idx);
+            if (before.lastIndexOf('<') > before.lastIndexOf('>')) return para;
+            if ((before.match(/<a\b/gi) || []).length > (before.match(/<\/a>/gi) || []).length) return para;
+            done = true;
+            const original = para.slice(idx, idx + anchor.length);
+            return `${before}<a href="${url}" style="color:#FF8300;text-decoration:underline;font-weight:600;">${original}</a>${para.slice(idx + anchor.length)}`;
+        });
+        return done ? out : null;
+    }
+    return {
+        injectImagesIntoBlogHtml: injectImagesMain,
+        slugify: slugifyMain,
+        parseSeoMeta: parseSeoMetaMain,
+        linkAnchorInParagraphs: linkAnchorMain,
+        buildAltMain,
+    };
+}
+
+test('WP-mode differential harness: injectImagesIntoBlogHtml, parseSeoMeta, linkAnchorInParagraphs, slugify, and WP buildImageAlt are byte-identical to origin/main a96572c across 5,000 seeded inputs', () => {
+    const ref = loadMainA96572cReferenceFunctions();
+
+    // Deterministic Mulberry32 PRNG (fixed seed corpus)
+    let state = 0x20261207 >>> 0;
+    const rand = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+    const randInt = (min, max) => min + Math.floor(rand() * (max - min + 1));
+
+    const atoms = [
+        'SAP Business One', 'ERP adoption', 'lot tracking', 'warehouse', 'FEFO picking',
+        ' — ', ' – ', ' - ', '--', '&mdash;', '&ndash;', '&#150;', '&#151;', '&#x96;', '&#x97;', '&#8212',
+        '&amp;', '&', '"quoted"', "'single'", '<strong>bold</strong>', '<em>énfasis</em>',
+        'adopción de ERP', 'gestión móvil', '15–30 users', 'Orders > 500', 'AT&T', '',
+    ];
+    const makePhrase = (minParts = 1, maxParts = 6) => {
+        const n = randInt(minParts, maxParts);
+        const out = [];
+        for (let i = 0; i < n; i++) out.push(pick(atoms));
+        return out.join(' ');
+    };
+
+    const origConsoleLog = console.log;
+    console.log = () => {};
+    let astroSanityDiffs = 0;
+
+    try {
+        const CORPUS_SIZE = 1000;
+        for (let i = 0; i < CORPUS_SIZE; i++) {
+            // 1. slugify
+            const slugInput = makePhrase(1, 8);
+            assert.equal(slugify(slugInput), ref.slugify(slugInput), `slugify mismatch at seed index ${i}`);
+
+            // 2. buildImageAlt (WP default & explicit 'wordpress') vs a96572c inline buildAlt
+            const secTitle = rand() < 0.2 ? '' : makePhrase(1, 4);
+            const imgObj = {
+                url: `https://celeritech.biz/wp-content/uploads/2026/12/img-${i}.jpg`,
+                alt: rand() < 0.25 ? '' : makePhrase(1, 4),
+            };
+            const altIdx = randInt(0, 4);
+            const kp = rand() < 0.2 ? '' : makePhrase(1, 3);
+            const expectedAlt = ref.buildAltMain(secTitle, imgObj, altIdx, kp);
+            assert.equal(buildImageAlt(secTitle, imgObj, altIdx, kp), expectedAlt, `buildImageAlt default mismatch at ${i}`);
+            assert.equal(
+                buildImageAlt(secTitle, imgObj, altIdx, kp, { outputStyle: 'wordpress' }),
+                expectedAlt,
+                `buildImageAlt wordpress mismatch at ${i}`,
+            );
+            if (buildImageAlt(secTitle, imgObj, altIdx, kp, { outputStyle: 'astro' }) !== expectedAlt) {
+                astroSanityDiffs++;
+            }
+
+            // 3. parseSeoMeta
+            const includeTitle = rand() < 0.85;
+            const includeDesc = rand() < 0.85;
+            const includeKw = rand() < 0.8;
+            const includeKp = rand() < 0.75;
+            const includeSlug = rand() < 0.6;
+            const seoHtml = [
+                includeKp ? `<!-- FOCUS_KEYPHRASE: ${makePhrase(1, 3)} -->` : '',
+                includeTitle ? `<!-- SEO_TITLE: ${makePhrase(2, 10)} -->` : '',
+                includeDesc ? `<!-- META_DESC: ${makePhrase(3, 18)} -->` : '',
+                includeSlug ? `<!-- SLUG: ${makePhrase(1, 4)} -->` : '',
+                includeKw ? `<!-- SEO_KEYWORDS: ${makePhrase(1, 2)}, ${makePhrase(1, 2)}, ${makePhrase(1, 2)} -->` : '',
+                `<p>${makePhrase(2, 6)}</p>`,
+            ].filter(Boolean).join('\n');
+            const fallbackKp = makePhrase(1, 2);
+            const expectedSeo = ref.parseSeoMeta(seoHtml, fallbackKp);
+            assert.deepEqual(parseSeoMeta(seoHtml, fallbackKp), expectedSeo, `parseSeoMeta default mismatch at ${i}`);
+            assert.deepEqual(
+                parseSeoMeta(seoHtml, fallbackKp, { outputStyle: 'wordpress' }),
+                expectedSeo,
+                `parseSeoMeta wordpress mismatch at ${i}`,
+            );
+            if (JSON.stringify(parseSeoMeta(seoHtml, fallbackKp, { outputStyle: 'astro' })) !== JSON.stringify(expectedSeo)) {
+                astroSanityDiffs++;
+            }
+
+            // 4. injectImagesIntoBlogHtml (covers H2s, H1-only, div-only, p-only, and bare prose)
+            const layout = pick(['h2', 'h1-only', 'div-only', 'p-only', 'bare']);
+            let bodyHtml = '';
+            if (layout === 'h2') {
+                const h2Count = randInt(1, 3);
+                const parts = ['<div style="max-width:780px;">', `<h1>${makePhrase(1, 3)}</h1>`, `<p>${makePhrase(2, 4)}</p>`];
+                for (let h = 0; h < h2Count; h++) {
+                    parts.push(`<h2 style="color:#FF8300;">${makePhrase(1, 3)}</h2>`, `<p>${makePhrase(2, 5)}</p>`);
+                }
+                parts.push('</div>');
+                bodyHtml = parts.join('\n');
+            } else if (layout === 'h1-only') {
+                bodyHtml = `<h1>${makePhrase(1, 3)}</h1>\n<p>${makePhrase(2, 5)}</p>`;
+            } else if (layout === 'div-only') {
+                bodyHtml = `<div class="wrap"><p>${makePhrase(2, 5)}</p></div>`;
+            } else if (layout === 'p-only') {
+                bodyHtml = `<p>${makePhrase(2, 5)}</p>\n<p>${makePhrase(2, 5)}</p>`;
+            } else {
+                bodyHtml = makePhrase(2, 5);
+            }
+            const imgCount = randInt(0, 3);
+            const imgs = Array.from({ length: imgCount }, (_, k) => ({
+                url: `https://celeritech.biz/wp-content/uploads/2026/12/pic-${i}-${k}.jpg`,
+                alt: makePhrase(1, 3),
+            }));
+            const h2Matches = [...bodyHtml.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
+            const secTitles = h2Matches.map(m => m[1].replace(/<[^>]+>/g, '').trim());
+            const expectedInjected = ref.injectImagesIntoBlogHtml(bodyHtml, imgs, h2Matches, secTitles, kp);
+            assert.equal(
+                injectImagesIntoBlogHtml(bodyHtml, imgs, h2Matches, secTitles, kp),
+                expectedInjected,
+                `injectImagesIntoBlogHtml default mismatch at ${i}`,
+            );
+            assert.equal(
+                injectImagesIntoBlogHtml(bodyHtml, imgs, h2Matches, secTitles, kp, { outputStyle: 'wordpress' }),
+                expectedInjected,
+                `injectImagesIntoBlogHtml wordpress mismatch at ${i}`,
+            );
+            if (injectImagesIntoBlogHtml(bodyHtml, imgs, h2Matches, secTitles, kp, { outputStyle: 'astro' }) !== expectedInjected) {
+                astroSanityDiffs++;
+            }
+
+            // 5. linkAnchorInParagraphs
+            const anchorTarget = pick(['SAP Business One', 'ERP adoption', 'lot tracking', 'FEFO picking', 'adopción de ERP']);
+            const paraHtml = [
+                `<h2>${anchorTarget} heading</h2>`,
+                `<p title="${anchorTarget}">First <a href="https://existing.example/">${anchorTarget}</a> and then ${makePhrase(2, 5)} ${anchorTarget} in prose.</p>`,
+                `<p>Second ${anchorTarget} paragraph.</p>`,
+            ].join('\n');
+            const targetUrl = 'https://celeritech.biz/blog/target-post/';
+            const expectedLinked = ref.linkAnchorInParagraphs(paraHtml, anchorTarget, targetUrl);
+            assert.equal(
+                linkAnchorInParagraphs(paraHtml, anchorTarget, targetUrl),
+                expectedLinked,
+                `linkAnchorInParagraphs default mismatch at ${i}`,
+            );
+            assert.equal(
+                linkAnchorInParagraphs(paraHtml, anchorTarget, targetUrl, { outputStyle: 'wordpress' }),
+                expectedLinked,
+                `linkAnchorInParagraphs wordpress mismatch at ${i}`,
+            );
+            if (linkAnchorInParagraphs(paraHtml, anchorTarget, targetUrl, { outputStyle: 'astro' }) !== expectedLinked) {
+                astroSanityDiffs++;
+            }
+        }
+    } finally {
+        console.log = origConsoleLog;
+    }
+
+    // Sanity check: forcing astro mode on the same seeded corpus must produce substantial differences,
+    // proving the differential harness genuinely detects behavioural divergence.
+    assert.ok(astroSanityDiffs > 500, `Expected astro sanity check to diverge, got only ${astroSanityDiffs} diffs`);
 });

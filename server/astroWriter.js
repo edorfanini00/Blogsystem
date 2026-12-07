@@ -4,6 +4,9 @@
 // legacy WordPress generation byte-for-byte unchanged.
 // ═══════════════════════════════════════════════════════════════════════════
 
+import { parseFragment } from 'parse5';
+import { decodeHTML, decodeHTMLAttribute, decodeHTMLStrict } from 'entities';
+
 const DEFAULT_ASTRO_REPO = 'edorfanini00/celeritech-website-remake';
 const DEFAULT_ASTRO_REF = 'main';
 const DEFAULT_CATALOG_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -34,46 +37,148 @@ export function resolveOutputStyle(override, env = process.env) {
     return raw === 'astro' ? 'astro' : 'wordpress';
 }
 
-// ─── Dash Detection & Normalization ──────────────────────────────────────────
-const HTML_DASH_ENTITY_RE = /&(?:mdash|#8212|#x2014);|&(?:ndash|#8211|#x2013);|&(?:#8213|#x2015);/gi;
+// ─── HTML Entity Normalization & Dash Stripping ──────────────────────────────
+// WHATWG HTML5 §13.2.5.73 numeric character reference cp1252 remap (0x80-0x9F).
+const WHATWG_CP1252_MAP = new Map([
+    [0x80, 0x20ac], [0x82, 0x201a], [0x83, 0x0192], [0x84, 0x201e],
+    [0x85, 0x2026], [0x86, 0x2020], [0x87, 0x2021], [0x88, 0x02c6],
+    [0x89, 0x2030], [0x8a, 0x0160], [0x8b, 0x2039], [0x8c, 0x0152],
+    [0x8e, 0x017d], [0x91, 0x2018], [0x92, 0x2019], [0x93, 0x201c],
+    [0x94, 0x201d], [0x95, 0x2022], [0x96, 0x2013], [0x97, 0x2014],
+    [0x98, 0x02dc], [0x99, 0x2122], [0x9a, 0x0161], [0x9b, 0x203a],
+    [0x9c, 0x0153], [0x9e, 0x017e], [0x9f, 0x0178],
+]);
 
-function decodeDashEntities(str) {
-    return String(str || '')
-        .replace(/&(?:mdash|#8212|#x2014);/gi, '\u2014')
-        .replace(/&(?:ndash|#8211|#x2013);/gi, '\u2013')
-        .replace(/&(?:#8213|#x2015);/gi, '\u2015');
+const CASE_INSENSITIVE_NAMED_EXTRAS = {
+    tab: '\t',
+    newline: '\n',
+};
+
+function decodeWhatwgCodePoint(rawDigits, radix) {
+    const trimmed = String(rawDigits || '').replace(/^0+/, '');
+    if (!trimmed) return '\uFFFD';
+    if ((radix === 16 && trimmed.length > 6) || (radix === 10 && trimmed.length > 7)) {
+        return '\uFFFD';
+    }
+    const cp = parseInt(trimmed, radix);
+    if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        return '\uFFFD';
+    }
+    if (WHATWG_CP1252_MAP.has(cp)) {
+        return String.fromCodePoint(WHATWG_CP1252_MAP.get(cp));
+    }
+    return String.fromCodePoint(cp);
+}
+
+function resolveNamedEntity(name) {
+    const exact = `&${name};`;
+    const decodedExact = decodeHTMLStrict(exact);
+    if (decodedExact !== exact) return decodedExact;
+
+    const lowerName = name.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(CASE_INSENSITIVE_NAMED_EXTRAS, lowerName)) {
+        return CASE_INSENSITIVE_NAMED_EXTRAS[lowerName];
+    }
+    const lower = `&${lowerName};`;
+    const decodedLower = decodeHTMLStrict(lower);
+    if (decodedLower !== lower) return decodedLower;
+
+    return null;
+}
+
+function decodeHtmlEntitiesOnce(str, { attributeMode = false } = {}) {
+    let out = String(str || '')
+        .replace(/&#x([0-9a-f]+);?/gi, (_m, hex) => decodeWhatwgCodePoint(hex, 16))
+        .replace(/&#([0-9]+);?/g, (_m, dec) => decodeWhatwgCodePoint(dec, 10));
+
+    out = attributeMode ? decodeHTMLAttribute(out) : decodeHTML(out);
+
+    // Case-insensitive named entities with semicolon (e.g. &MDASH;, &NDASH;, &COLON;, &TAB;, &NEWLINE;)
+    out = out.replace(/&([a-zA-Z][a-zA-Z0-9]{1,31});/g, (full, name) => {
+        const resolved = resolveNamedEntity(name);
+        return resolved !== null ? resolved : full;
+    });
+
+    // Named entities without semicolon when not followed by identifier chars or '=' (e.g. &ndash, &mdash, &horbar, &colon)
+    out = out.replace(/&([a-zA-Z][a-zA-Z0-9]{1,31})(?![a-zA-Z0-9;=])/g, (full, name) => {
+        const resolved = resolveNamedEntity(name);
+        return resolved !== null ? resolved : full;
+    });
+
+    return out;
+}
+
+function decodeHtmlEntitiesToFixpoint(input, { attributeMode = false, maxPasses = 16 } = {}) {
+    let cur = String(input ?? '');
+    if (!cur.includes('&')) return { value: cur, converged: true };
+
+    for (let i = 0; i < maxPasses; i++) {
+        const next = decodeHtmlEntitiesOnce(cur, { attributeMode });
+        if (next === cur) {
+            return { value: cur, converged: true };
+        }
+        cur = next;
+        if (!cur.includes('&')) {
+            return { value: cur, converged: true };
+        }
+    }
+    const checkNext = decodeHtmlEntitiesOnce(cur, { attributeMode });
+    return { value: cur, converged: checkNext === cur };
 }
 
 /**
- * Normalize em dashes (—), en dashes (–), horizontal bars (―), HTML dash entities,
- * double hyphens (--), and spaced hyphens (" - ") out of customer-facing text,
- * while preserving normal unspaced hyphens inside compound words and numbers
- * (e.g. "sap-business-one", "on-premises", "multi-currency", "15-30").
+ * Full HTML5 entity normalization:
+ * - Decimal and hexadecimal numeric character references (with or without ';', leading zeros)
+ * - WHATWG HTML5 cp1252 (0x80-0x9F) remap (e.g. &#150;/&#x96; -> U+2013, &#151;/&#x97; -> U+2014)
+ * - Full HTML5 named character references (with or without ';', including case-insensitive variants)
+ * - Iterated to a bounded fixpoint so multi-encoded entities normalize cleanly.
+ */
+export function normalizeHtmlEntities(input, options = {}) {
+    return decodeHtmlEntitiesToFixpoint(input, options).value;
+}
+
+// All editorial dash glyphs forbidden in Astro prose/metadata/alt text:
+// U+2012 figure dash, U+2013 en dash, U+2014 em dash, U+2015 horizontal bar,
+// U+2212 minus sign, U+2E3A two-em dash, U+2E3B three-em dash, U+FE58 small em dash, U+FF0D fullwidth hyphen-minus.
+const UNICODE_DASH_CHARS = '\u2012\u2013\u2014\u2015\u2212\u2E3A\u2E3B\uFE58\uFF0D';
+const UNICODE_DASH_RE_SRC = `[${UNICODE_DASH_CHARS}]`;
+
+/**
+ * Normalize em dashes (—), en dashes (–), horizontal bars (―), other Unicode dash glyphs,
+ * HTML/numeric/cp1252 dash entities (with or without semicolons), double hyphens (--),
+ * and spaced hyphens (" - ") out of customer-facing text, while preserving normal unspaced
+ * hyphens inside compound words and numbers (e.g. "sap-business-one", "on-premises", "15-30").
  */
 export function stripDashesFromText(input, { preserveEdgeSeparator = false } = {}) {
     if (!input) return '';
-    let out = decodeDashEntities(input);
+    let out = normalizeHtmlEntities(input);
 
-    // 1. Numeric ranges with en/em dash -> plain unspaced hyphen (e.g. "15–30" -> "15-30").
-    out = out.replace(/(\d)[ \t]*[\u2013\u2014\u2015][ \t]*(\d)/g, '$1-$2');
+    // 1. Numeric ranges with any Unicode dash glyph -> plain unspaced hyphen (e.g. "15–30" -> "15-30").
+    out = out.replace(new RegExp(`(\\d)[ \\t]*${UNICODE_DASH_RE_SRC}[ \\t]*(\\d)`, 'g'), '$1-$2');
 
-    // 2. Unspaced en-dash between letters (compound modifier like "US–LatAm" or "cost–benefit") -> plain hyphen.
-    out = out.replace(/([\p{L}])\u2013([\p{L}])/gu, '$1-$2');
+    // 2. Unspaced en/figure/minus/fullwidth dash between letters (e.g. "US–LatAm", "cost–benefit") -> plain hyphen.
+    out = out.replace(/([\p{L}])[\u2012\u2013\u2212\uFF0D]([\p{L}])/gu, '$1-$2');
 
-    // 3. Spaced en/em dashes, spaced hyphens (" - ", " -- "), or multi-hyphens ("--") -> comma pause.
-    out = out.replace(/[ \t]+(?:[\u2013\u2014\u2015]+|-+)[ \t]+/g, ', ');
+    // 2b. Unspaced minus/fullwidth sign directly before a number at start or after whitespace/opening delimiter (e.g. "−5%" -> "-5%").
+    out = out.replace(/(^|[\s([{"'])[\u2212\uFF0D](\d)/g, '$1-$2');
 
-    // 4. Unspaced em-dash / horizontal bar / double-hyphen between words -> comma pause.
-    out = out.replace(/([\p{L}\p{N})\]"'])(?:[\u2014\u2015]+|--+)([\p{L}\p{N}(\["'])/gu, '$1, $2');
+    // 3. Spaced Unicode dashes, spaced hyphens (" - ", " -- "), or multi-hyphens ("--") -> comma pause.
+    out = out.replace(new RegExp(`[ \\t]+(?:${UNICODE_DASH_RE_SRC}+|-+)[ \\t]+`, 'g'), ', ');
+
+    // 4. Unspaced em/horizontal/multi-em dash or double-hyphen between word/number tokens -> comma pause.
+    out = out.replace(
+        new RegExp(`([\\p{L}\\p{N})\\]"'])(?:${UNICODE_DASH_RE_SRC}+|--+)([\\p{L}\\p{N}(\\["'])`, 'gu'),
+        '$1, $2',
+    );
 
     if (!preserveEdgeSeparator) {
         // Leading / trailing stray dashes or double-hyphens at string boundaries
-        out = out.replace(/^[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*/g, '');
-        out = out.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*$/g, '');
+        out = out.replace(new RegExp(`^[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+)[ \\t]*`, 'g'), '');
+        out = out.replace(new RegExp(`[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+)[ \\t]*$`, 'g'), '');
     }
 
-    // 5. Any remaining stray em/en/horizontal-bar dashes or double-hyphens anywhere
-    out = out.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*/g, ', ');
+    // 5. Any remaining stray Unicode dash glyphs or double-hyphens anywhere
+    out = out.replace(new RegExp(`[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+)[ \\t]*`, 'g'), ', ');
 
     // 6. Clean up duplicate punctuation produced adjacent to existing punctuation (e.g. ":, " or ",, ")
     out = out
@@ -91,91 +196,160 @@ export function stripDashesFromText(input, { preserveEdgeSeparator = false } = {
     return out;
 }
 
-const INLINE_CLOSE_TAG_RE = /^<\/(?:strong|b|em|i|a|code|mark|u|s|small|sub|sup|abbr|cite|q|time|span)\b/i;
-const INLINE_OPEN_TAG_RE = /^<(?:strong|b|em|i|a|code|mark|u|s|small|sub|sup|abbr|cite|q|time|span)\b/i;
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
+
+const VOID_HTML_TAGS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
+    'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+const INLINE_TAGS = new Set([
+    'strong', 'b', 'em', 'i', 'a', 'code', 'mark', 'u', 's',
+    'small', 'sub', 'sup', 'abbr', 'cite', 'q', 'time', 'span',
+    'kbd', 'samp', 'del', 'ins',
+]);
+
+const CODE_SKIP_TAGS = new Set([
+    'code', 'pre', 'script', 'style', 'svg', 'math', 'template', 'noscript', 'textarea',
+]);
+
+const BLOCK_TRIM_COMMA_TAGS = new Set([
+    'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'td', 'th', 'figcaption', 'dt', 'dd',
+]);
+
+const BOOLEAN_HTML_ATTRS = new Set([
+    'reversed', 'disabled', 'checked', 'readonly', 'required', 'hidden', 'multiple', 'selected',
+]);
+
+export function escapeHtmlText(val) {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
 
 export function escapeHtmlAttr(val) {
     return String(val ?? '')
-        .replace(/&(?!(?:amp|lt|gt|quot|#39|#x[0-9a-f]+|#\d+);)/gi, '&amp;')
+        .replace(/&/g, '&amp;')
         .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
 }
 
+const INTER_TAG_SOLE_DASH_RE = new RegExp(`^[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+)[ \\t]*$`);
+const LEADING_INLINE_DASH_RE = new RegExp(`^[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+|[ \\t]+-+[ \\t]+)[ \\t]*`);
+const LEADING_INLINE_DASH_STRIP_RE = new RegExp(`^[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+|-+)[ \\t]*`);
+const TRAILING_INLINE_DASH_RE = new RegExp(`[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+|[ \\t]+-+[ \\t]+)[ \\t]*$`);
+const TRAILING_INLINE_DASH_STRIP_RE = new RegExp(`[ \\t]*(?:${UNICODE_DASH_RE_SRC}+|--+|-+)[ \\t]*$`);
+
+function emitDashStrippedNodes(children, insideCode = false) {
+    if (!Array.isArray(children) || !children.length) return '';
+
+    return children.map((child, idx) => {
+        if (!child) return '';
+        if (child.nodeName === '#comment') {
+            return `<!--${String(child.data || '').replace(/-->/g, '--&gt;')}-->`;
+        }
+        if (child.nodeName === '#documentType') {
+            return '';
+        }
+        if (child.nodeName === '#text') {
+            if (insideCode) {
+                return escapeHtmlText(child.value);
+            }
+
+            const prev = children[idx - 1];
+            const next = children[idx + 1];
+            const afterInline = Boolean(prev?.tagName && INLINE_TAGS.has(prev.tagName.toLowerCase()));
+            const beforeInline = Boolean(next?.tagName && INLINE_TAGS.has(next.tagName.toLowerCase()));
+            const decoded = normalizeHtmlEntities(child.value);
+
+            // Inter-tag sole dash or double-hyphen (e.g. <strong>Label</strong>—<em>value</em> or <strong>A</strong>--<em>B</em>)
+            if (INTER_TAG_SOLE_DASH_RE.test(decoded)) {
+                return (afterInline || beforeInline) ? ', ' : '';
+            }
+
+            let textPart = decoded;
+            let prefixComma = false;
+            let suffixComma = false;
+
+            if (afterInline && LEADING_INLINE_DASH_RE.test(textPart)) {
+                textPart = textPart.replace(LEADING_INLINE_DASH_STRIP_RE, '');
+                prefixComma = true;
+            }
+            if (beforeInline && TRAILING_INLINE_DASH_RE.test(textPart)) {
+                textPart = textPart.replace(TRAILING_INLINE_DASH_STRIP_RE, '');
+                suffixComma = true;
+            }
+
+            const hasLeadingSpace = /^[ \t]/.test(textPart);
+            const hasTrailingSpace = /[ \t]$/.test(textPart);
+            let cleaned = stripDashesFromText(textPart, {
+                preserveEdgeSeparator: hasLeadingSpace || hasTrailingSpace,
+            });
+
+            if (prefixComma) {
+                cleaned = cleaned ? `, ${cleaned.replace(/^[ \t,]+/, '')}` : ', ';
+            }
+            if (suffixComma) {
+                cleaned = cleaned ? `${cleaned.replace(/[ \t,]+$/, '')}, ` : ', ';
+            }
+            return escapeHtmlText(cleaned);
+        }
+
+        const tag = String(child.tagName || child.nodeName || '').toLowerCase();
+        if (!tag || tag.startsWith('#')) return '';
+
+        const nextInsideCode = insideCode || CODE_SKIP_TAGS.has(tag);
+        let attrStr = '';
+        for (const attr of child.attrs || []) {
+            const aName = attr.prefix ? `${attr.prefix}:${attr.name}` : attr.name;
+            const lowerAttr = aName.toLowerCase();
+            if (!nextInsideCode && (lowerAttr === 'alt' || lowerAttr === 'title' || lowerAttr === 'aria-label')) {
+                const cleanedAttr = stripDashesFromText(attr.value).trim();
+                attrStr += ` ${aName}="${escapeHtmlAttr(cleanedAttr)}"`;
+            } else if (attr.value === '' && BOOLEAN_HTML_ATTRS.has(lowerAttr)) {
+                attrStr += ` ${aName}`;
+            } else {
+                attrStr += ` ${aName}="${escapeHtmlAttr(attr.value)}"`;
+            }
+        }
+
+        if (VOID_HTML_TAGS.has(tag)) {
+            return `<${tag}${attrStr} />`;
+        }
+        if (tag === 'template' && child.content) {
+            const inner = emitDashStrippedNodes(child.content.childNodes || [], true);
+            return `<template${attrStr}>${inner}</template>`;
+        }
+        if (tag === 'script' || tag === 'style') {
+            const rawInner = (child.childNodes || []).map(c => c.value || '').join('');
+            return `<${tag}${attrStr}>${rawInner}</${tag}>`;
+        }
+
+        let inner = emitDashStrippedNodes(child.childNodes || [], nextInsideCode);
+        if (!nextInsideCode && BLOCK_TRIM_COMMA_TAGS.has(tag)) {
+            inner = inner.replace(/^\s*,\s+/, '').replace(/\s*,\s*$/, '');
+        }
+        return `<${tag}${attrStr}>${inner}</${tag}>`;
+    }).join('');
+}
+
 /**
- * Strip em/en dashes and spaced-hyphen punctuation across an HTML fragment:
- * cleans visible text nodes AND human-readable tag attributes (alt, title, aria-label),
- * while leaving URLs (href, src), slugs, ids, and tag syntax untouched.
+ * Strip em/en dashes and spaced-hyphen punctuation across an HTML fragment using
+ * a real HTML5 AST (parse5):
+ * - Cleans visible prose text nodes AND human-readable attributes (alt, title, aria-label)
+ * - Leaves <code> and <pre> content untouched (preserving CLI flags like `npm --force`)
+ * - Leaves URLs (href, src), slugs, ids, and tag syntax untouched
+ * - Re-serializes text and attribute values safely with & / < / > / " escaping
  */
 export function stripDashesInHtml(html) {
     if (!html) return '';
-    // Quote-aware tag & comment splitter so '>' inside quoted attributes never splits a tag.
-    const tokenRe = /(<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:[^>"']|"[^"]*"|'[^']*')*>)/g;
-    const parts = String(html).split(tokenRe);
-
-    const out = parts.map((part, idx) => {
-        if (!part) return '';
-        if (part.startsWith('<!--')) return part;
-        if (part.startsWith('<') && part.endsWith('>')) {
-            return part.replace(
-                /\b(alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-                (_m, attr, dq, sq) => {
-                    const val = dq !== undefined ? dq : sq;
-                    const cleaned = escapeHtmlAttr(stripDashesFromText(val).trim());
-                    return `${attr}="${cleaned}"`;
-                },
-            );
-        }
-
-        const prevTag = parts[idx - 1] || '';
-        const nextTag = parts[idx + 1] || '';
-        const afterInline = INLINE_CLOSE_TAG_RE.test(prevTag);
-        const beforeInline = INLINE_OPEN_TAG_RE.test(nextTag);
-        const decoded = decodeDashEntities(part);
-
-        // Inter-tag sole dash or double-hyphen (e.g. <strong>Label</strong>—<em>value</em> or <strong>A</strong>--<em>B</em>)
-        if (/^[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*$/.test(decoded)) {
-            if (afterInline || beforeInline) {
-                return ', ';
-            }
-            return '';
-        }
-
-        let textPart = decoded;
-        let prefixComma = false;
-        let suffixComma = false;
-
-        if (afterInline && /^[ \t]*(?:[\u2013\u2014\u2015]+|--+|[ \t]+-+[ \t]+)[ \t]*/.test(textPart)) {
-            textPart = textPart.replace(/^[ \t]*(?:[\u2013\u2014\u2015]+|--+|-+)[ \t]*/, '');
-            prefixComma = true;
-        }
-        if (beforeInline && /[ \t]*(?:[\u2013\u2014\u2015]+|--+|[ \t]+-+[ \t]+)[ \t]*$/.test(textPart)) {
-            textPart = textPart.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+|-+)[ \t]*$/, '');
-            suffixComma = true;
-        }
-
-        const hasLeadingSpace = /^[ \t]/.test(textPart);
-        const hasTrailingSpace = /[ \t]$/.test(textPart);
-        let cleaned = stripDashesFromText(textPart, {
-            preserveEdgeSeparator: hasLeadingSpace || hasTrailingSpace,
-        });
-
-        if (prefixComma) {
-            cleaned = cleaned ? `, ${cleaned.replace(/^[ \t,]+/, '')}` : ', ';
-        }
-        if (suffixComma) {
-            cleaned = cleaned ? `${cleaned.replace(/[ \t,]+$/, '')}, ` : ', ';
-        }
-        return cleaned;
-    }).join('');
-
-    // Clean any ", </p>" or "<p>, " edge artifacts created across block tag boundaries
-    return out
-        .replace(/(<(?:p|h[1-6]|li|blockquote|td|th)\b(?:[^>"']|"[^"]*"|'[^']*')*>)\s*,\s+/gi, '$1')
-        .replace(/\s*,\s*(<\/(?:p|h[1-6]|li|blockquote|td|th)>)/gi, '$1');
+    const fragment = parseFragment(String(html));
+    return emitDashStrippedNodes(fragment.childNodes || [], false);
 }
 
-// ─── Title Extraction & Clean Semantic HTML Sanitizer ────────────────────────
+// ─── Title Extraction & Deny-by-Default Allowlist HTML Emitter ───────────────
 /**
  * Extract the article H1/headline into metadata before inner <h1> tags and
  * SEO comments are stripped from the body.
@@ -192,13 +366,32 @@ export function extractAstroTitle(html, fallback = '') {
     return stripDashesFromText(raw).trim();
 }
 
-const VOID_HTML_TAGS = new Set([
-    'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
-    'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+// Elements dropped completely with all descendants / template content.
+// Includes inner <h1> (Astro PageContent renders the single visible <h1> from metadata).
+const DROP_WITH_CONTENT_TAGS = new Set([
+    'h1',
+    'script', 'style', 'iframe', 'object', 'embed', 'form',
+    'svg', 'math', 'applet', 'template', 'noscript', 'noembed', 'noframes',
+    'head', 'title', 'base', 'link', 'meta',
+    'input', 'button', 'textarea', 'select', 'option', 'optgroup', 'datalist', 'keygen', 'output',
+    'canvas', 'audio', 'video', 'picture', 'source', 'track', 'map', 'area', 'param',
+    'frame', 'frameset', 'dialog', 'slot', 'portal',
 ]);
 
-// Allowlisted semantic attributes per tag for clean Astro HTML (blocks all style,
-// on*, srcdoc, formaction, data-elementor-*, and slash/quote attribute smuggling).
+// Deny-by-default semantic element allowlist for Astro .article-body.
+// Any element NOT in ALLOWED_ASTRO_TAGS (and not in DROP_WITH_CONTENT_TAGS),
+// including <div>, <span>, custom/hyphenated elements (<x-foo>), and namespaced tags (<o:p>),
+// is unwrapped: its opening/closing tags and attributes are discarded and its children are emitted.
+const ALLOWED_ASTRO_TAGS = new Set([
+    'p', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+    'blockquote', 'pre',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption',
+    'figure', 'figcaption', 'img',
+    'strong', 'b', 'em', 'i', 'code', 'a', 'br', 'hr', 'sub', 'sup',
+]);
+
+// Allowlisted semantic attributes per allowlisted tag (blocks all style, on*, srcdoc, formaction, etc.).
 const GLOBAL_SAFE_ATTRS = new Set(['id', 'title', 'aria-label', 'lang']);
 const TAG_SAFE_ATTRS = {
     a: new Set(['href', 'rel', 'target', ...GLOBAL_SAFE_ATTRS]),
@@ -208,36 +401,52 @@ const TAG_SAFE_ATTRS = {
     ol: new Set(['start', 'reversed', 'type', ...GLOBAL_SAFE_ATTRS]),
 };
 
-function decodeHtmlAttrEntities(val) {
-    return String(val || '')
-        .replace(/&#x([0-9a-f]+);?/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16) || 0))
-        .replace(/&#([0-9]+);?/g, (_m, dec) => String.fromCodePoint(parseInt(dec, 10) || 0))
-        .replace(/&colon;/gi, ':')
-        .replace(/&tab;/gi, '\t')
-        .replace(/&newline;/gi, '\n')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .replace(/&quot;/gi, '"')
-        .replace(/&#39;/gi, "'")
-        .replace(/&amp;/gi, '&');
-}
+// Strips all C0/C1 control characters (including \u000B, \u000C, \u0085), Unicode format chars,
+// and ASCII/Unicode whitespace (including \u00A0 NBSP).
+const URL_CONTROL_OR_WHITESPACE_RE = /[\u0000-\u0020\u007F-\u00A0\u0085\u00AD\s\p{Cc}\p{Cf}\p{Z}]+/gu;
 
-function isUnsafeUrlValue(rawUrl) {
-    const normalized = decodeHtmlAttrEntities(rawUrl)
-        .replace(/[\x00-\x20]+/g, '')
-        .toLowerCase();
-    return (
-        !normalized ||
-        normalized.startsWith('javascript:') ||
-        normalized.startsWith('vbscript:') ||
-        normalized.startsWith('data:text/html') ||
-        normalized.includes('elementor-action')
-    );
+const SAFE_HREF_ALLOWLIST_RE = /^(?:https:\/\/[^/\\]|\/(?![/\\])|#|mailto:[^\s/\\])/i;
+const SAFE_SRC_ALLOWLIST_RE = /^(?:https:\/\/[^/\\]|\/(?![/\\])|#|mailto:[^\s/\\]|data:image\/(?:png|jpe?g|webp|gif);base64,[a-z0-9+/=]+$)/i;
+
+/**
+ * Fully decode HTML entities to fixpoint, strip all control and ASCII/Unicode whitespace
+ * characters, and enforce a strict scheme allowlist:
+ * - href: https:, root-relative / (not // or /\), #, mailto:
+ * - src:  https:, root-relative / (not // or /\), #, mailto:, plus raster base64 data:image/{png,jpeg,webp,gif};base64,...
+ *         (never data:text/html or data:image/svg+xml).
+ * Returns the cleaned URL string if valid, or null if disallowed.
+ */
+function sanitizeAstroUrl(attrName, rawUrl) {
+    if (rawUrl === null || rawUrl === undefined) return null;
+
+    const attrDecoded = decodeHtmlEntitiesToFixpoint(rawUrl, { attributeMode: true });
+    if (!attrDecoded.converged) return null;
+
+    const fullDecoded = decodeHtmlEntitiesToFixpoint(rawUrl, { attributeMode: false });
+    if (!fullDecoded.converged) return null;
+
+    const cleaned = attrDecoded.value.replace(URL_CONTROL_OR_WHITESPACE_RE, '');
+    const fullCheck = fullDecoded.value.replace(URL_CONTROL_OR_WHITESPACE_RE, '');
+    if (!cleaned || !fullCheck) return null;
+
+    if (
+        cleaned.toLowerCase().includes('elementor-action') ||
+        fullCheck.toLowerCase().includes('elementor-action')
+    ) {
+        return null;
+    }
+
+    const allowRe = attrName === 'src' ? SAFE_SRC_ALLOWLIST_RE : SAFE_HREF_ALLOWLIST_RE;
+    if (!allowRe.test(cleaned) || !allowRe.test(fullCheck)) {
+        return null;
+    }
+
+    return cleaned;
 }
 
 /**
- * Tokenize attributes inside an HTML opening tag using HTML5 delimiter rules
- * (both whitespace and '/' act as attribute separators outside quotes).
+ * Tokenize attributes inside a raw HTML tag fragment using HTML5 delimiter rules
+ * (used by post-check inspection of malformed/closing tag attributes).
  */
 function tokenizeHtmlAttributes(rawAttrs) {
     const tokens = [];
@@ -246,11 +455,9 @@ function tokenizeHtmlAttributes(rawAttrs) {
     let i = 0;
 
     while (i < len) {
-        // Skip whitespace and HTML5 '/' attribute separators
         while (i < len && /[\s/]/.test(src[i])) i++;
         if (i >= len) break;
 
-        // Read attribute name
         const nameStart = i;
         while (i < len && !/[\s=/'"<>]/.test(src[i])) i++;
         if (i === nameStart) {
@@ -259,13 +466,12 @@ function tokenizeHtmlAttributes(rawAttrs) {
         }
         const name = src.slice(nameStart, i).toLowerCase();
 
-        // Skip whitespace before optional '='
         while (i < len && /\s/.test(src[i])) i++;
         let value = '';
         let hasValue = false;
         if (i < len && src[i] === '=') {
             hasValue = true;
-            i++; // consume '='
+            i++;
             while (i < len && /\s/.test(src[i])) i++;
             if (i < len && (src[i] === '"' || src[i] === "'")) {
                 const quote = src[i];
@@ -285,123 +491,142 @@ function tokenizeHtmlAttributes(rawAttrs) {
     return tokens;
 }
 
-function cleanTagAttributes(tagName, rawAttrs) {
-    if (!rawAttrs) return '';
-    const lowerTag = tagName.toLowerCase();
-    const allowedSet = TAG_SAFE_ATTRS[lowerTag] || GLOBAL_SAFE_ATTRS;
-    const parsed = tokenizeHtmlAttributes(rawAttrs);
-    if (!parsed.length) return '';
+function emitSanitizedAstroNode(node, opts) {
+    if (!node) return '';
 
-    const kept = [];
-    const seen = new Set();
-    let hrefValue = null;
-
-    for (const attr of parsed) {
-        if (!allowedSet.has(attr.name) || seen.has(attr.name)) continue;
-        if (attr.name === 'href' || attr.name === 'src') {
-            if (isUnsafeUrlValue(attr.value)) continue;
-            if (attr.name === 'href') hrefValue = attr.value;
-        }
-        seen.add(attr.name);
-        kept.push(attr);
+    if (node.nodeName === '#document-fragment' || node.nodeName === '#document') {
+        return (node.childNodes || []).map(c => emitSanitizedAstroNode(c, opts)).join('');
+    }
+    if (node.nodeName === '#comment') {
+        if (opts.stripComments) return '';
+        return `<!--${String(node.data || '').replace(/-->/g, '--&gt;')}-->`;
+    }
+    if (node.nodeName === '#text') {
+        return escapeHtmlText(node.value);
+    }
+    if (node.nodeName === '#documentType') {
+        return '';
     }
 
-    const isInternalLink = lowerTag === 'a' && typeof hrefValue === 'string' && hrefValue.trim().startsWith('/');
-    const serialized = [];
+    const tag = String(node.tagName || node.nodeName || '').toLowerCase();
+    if (!tag || (node.namespaceURI && node.namespaceURI !== HTML_NS)) {
+        return '';
+    }
+    if (DROP_WITH_CONTENT_TAGS.has(tag)) {
+        return '';
+    }
+    if (!ALLOWED_ASTRO_TAGS.has(tag)) {
+        // Deny-by-default unwrap: discard unknown/custom/hyphenated/div/span tag & attrs, emit safe children
+        return (node.childNodes || []).map(c => emitSanitizedAstroNode(c, opts)).join('');
+    }
+
+    const allowedSet = TAG_SAFE_ATTRS[tag] || GLOBAL_SAFE_ATTRS;
+    const seen = new Set();
+    const kept = [];
+    let validHref = null;
+    let validSrc = null;
+
+    for (const attr of node.attrs || []) {
+        if (attr.prefix || attr.namespace) continue;
+        const name = String(attr.name || '').toLowerCase();
+        if (!allowedSet.has(name) || seen.has(name)) continue;
+
+        if (name === 'href' || name === 'src') {
+            const safeUrl = sanitizeAstroUrl(name, attr.value);
+            if (!safeUrl) continue;
+            if (name === 'href') validHref = safeUrl;
+            if (name === 'src') validSrc = safeUrl;
+            seen.add(name);
+            kept.push({ name, value: safeUrl, isBoolean: false });
+        } else {
+            const isBoolean = tag === 'ol' && name === 'reversed' && attr.value === '';
+            seen.add(name);
+            kept.push({ name, value: attr.value, isBoolean });
+        }
+    }
+
+    if (tag === 'a' && !validHref) {
+        return (node.childNodes || []).map(c => emitSanitizedAstroNode(c, opts)).join('');
+    }
+    if (tag === 'img' && !validSrc) {
+        return '';
+    }
+
+    const isInternalLink = tag === 'a' && validHref.startsWith('/');
+    let attrStr = '';
     for (const attr of kept) {
         if (isInternalLink && (attr.name === 'target' || attr.name === 'rel')) continue;
-        if (!attr.hasValue && attr.name === 'reversed') {
-            serialized.push(' reversed');
+        if (attr.isBoolean) {
+            attrStr += ' reversed';
         } else {
-            serialized.push(` ${attr.name}="${escapeHtmlAttr(decodeHtmlAttrEntities(attr.value))}"`);
+            attrStr += ` ${attr.name}="${escapeHtmlAttr(attr.value)}"`;
         }
     }
-    return serialized.join('');
+
+    if (VOID_HTML_TAGS.has(tag)) {
+        return `<${tag}${attrStr} />`;
+    }
+
+    const inner = (node.childNodes || []).map(c => emitSanitizedAstroNode(c, opts)).join('');
+    return `<${tag}${attrStr}>${inner}</${tag}>`;
+}
+
+function tidyBlankLinesOutsidePre(html) {
+    return String(html || '')
+        .split(/(<pre\b[^>]*>[\s\S]*?<\/pre>)/gi)
+        .map((chunk, idx) => {
+            if (idx % 2 === 1) return chunk;
+            return chunk
+                .replace(/[ \t]+\n/g, '\n')
+                .replace(/\n{3,}/g, '\n\n');
+        })
+        .join('')
+        .trim();
 }
 
 /**
- * Sanitize HTML for the Astro site (.article-body):
- * - Strips markdown code fences
- * - Strips <script>, <style>, <iframe>, <object>, <embed>, <form>, <svg>, <math>, <input>, <link>, <meta>, <base>, etc.
- * - Strips inner <h1>...</h1> (Astro PageContent renders the single visible <h1>)
- * - Unwraps wrapper <div> and presentational <span> tags
- * - Neutralizes javascript:/vbscript:/elementor-action hrefs and srcs (including '/' and entity smuggling)
- * - Allowlists clean semantic attributes (guaranteeing zero inline style="..." and zero on*= handlers)
- * - Strips HTML comments by default
+ * Sanitize HTML for the Astro site (.article-body) using parse5 + a deny-by-default
+ * allowlist AST emitter:
+ * - Strips markdown code fences and HTML comments (by default)
+ * - Drops dangerous/foreign/form/metadata containers (<script>, <style>, <iframe>, <svg>, <math>, <template>, <h1>, etc.)
+ * - Unwraps unknown, custom, hyphenated, <div>, and <span> tags (keeping safe children; stripped fragments can never reassemble)
+ * - Enforces a strict URL scheme allowlist on href/src after fixpoint entity decoding and control/whitespace stripping
+ * - Escapes every &, <, > in text nodes and &, ", <, > in attribute values (idempotent on pass 1)
  */
 export function sanitizeAstroHtml(input, { stripComments = true } = {}) {
     if (!input) return '';
-    let html = String(input)
+    const strippedFences = String(input)
         .replace(/^```(?:html)?\s*\n?/i, '')
         .replace(/\n?```\s*$/i, '');
 
-    if (stripComments) {
-        html = html.replace(/<!--[\s\S]*?-->/g, '');
-    }
-
-    const qAttrs = `(?:[^>"']|"[^"]*"|'[^']*')*`;
-
-    // 1. Remove dangerous container tags and their entire contents
-    html = html.replace(
-        new RegExp(`<(script|style|iframe|object|embed|form|svg|math|applet|template|noscript)(?:[\\s/]${qAttrs})?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'),
-        '',
-    );
-    // Catch unclosed / self-closing dangerous tags, metadata injection tags, and form controls
-    html = html.replace(
-        new RegExp(`<\\/?(?:script|style|iframe|object|embed|form|svg|math|applet|template|noscript|input|button|textarea|select|option|link|meta|base)(?:[\\s/]${qAttrs})?>`, 'gi'),
-        '',
-    );
-
-    // 2. Strip inner <h1>...</h1> completely
-    html = html.replace(new RegExp(`<h1(?:[\\s/]${qAttrs})?>[\\s\\S]*?<\\/h1\\s*>`, 'gi'), '');
-    html = html.replace(new RegExp(`<\\/?h1(?:[\\s/]${qAttrs})?>`, 'gi'), '');
-
-    // 3. Unwrap all wrapper <div> and presentational <span> tags
-    html = html.replace(new RegExp(`<\\/?(?:div|span)(?:[\\s/]${qAttrs})?>`, 'gi'), '');
-
-    // 4. Clean attributes on all remaining opening / self-closing HTML tags (quote-aware & '/' separator-aware)
-    html = html.replace(
-        new RegExp(`<([a-zA-Z][a-zA-Z0-9]*)(${qAttrs})>`, 'g'),
-        (full, tag, rawRest) => {
-            if (rawRest && !/^[\s/]/.test(rawRest)) return full;
-            const isVoid = VOID_HTML_TAGS.has(tag.toLowerCase());
-            const attrsPart = isVoid ? rawRest.replace(/\/\s*$/, '') : rawRest;
-            const cleanedAttrs = cleanTagAttributes(tag, attrsPart);
-            const suffix = isVoid ? ' />' : '>';
-            return `<${tag}${cleanedAttrs}${suffix}`;
-        },
-    );
-
-    // 5. Unwrap any <a> tags without a valid href, and drop <img> tags without a valid src
-    html = html.replace(/<a(?:\s+(?!href=)[a-z0-9-]+="[^"]*")*\s*>([\s\S]*?)<\/a\s*>/gi, '$1');
-    html = html.replace(/<img(?:\s+(?!src=)[a-z0-9-]+="[^"]*")*\s*\/?>/gi, '');
-
-    // 6. Tidy blank lines
-    html = html
-        .replace(/[ \t]+\n/g, '\n')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-
-    return html;
+    const fragment = parseFragment(strippedFences);
+    const emitted = emitSanitizedAstroNode(fragment, { stripComments });
+    return tidyBlankLinesOutsidePre(emitted);
 }
 
 // ─── Image Alt Builder & Lightweight Dimension Parser ────────────────────────
 /**
  * Build image alt text.
  * - In 'wordpress' mode (default): byte-for-byte identical to original server.js logic.
- * - In 'astro' mode: zero em/en dashes or spaced hyphens in alt text.
+ * - In 'astro' mode: full numeric/named/cp1252 entity normalization + zero em/en dashes or spaced hyphens.
  */
 export function buildImageAlt(sectionTitle, image, index, focusKeyphrase = '', { outputStyle = 'wordpress' } = {}) {
     const isAstro = outputStyle === 'astro';
     const rawKp = (focusKeyphrase || '').replace(/"/g, '').trim();
     const kp = isAstro
-        ? stripDashesFromText(decodeHtmlAttrEntities(rawKp)).replace(/["]/g, '').trim()
+        ? stripDashesFromText(normalizeHtmlEntities(rawKp))
+            .replace(/[\u0000-\u001F\u007F-\u009F"]/g, '')
+            .trim()
         : rawKp;
 
     const rawBase = isAstro
-        ? decodeHtmlAttrEntities((sectionTitle || image?.alt || '').replace(/<\/?[a-zA-Z][^>]*>/g, '')).replace(/"/g, '').trim()
+        ? normalizeHtmlEntities((sectionTitle || image?.alt || '').replace(/<\/?[a-zA-Z][^>]*>/g, ''))
+            .replace(/[\u0000-\u001F\u007F-\u009F"]/g, '')
+            .trim()
         : (sectionTitle || image?.alt || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
-    const base = isAstro ? stripDashesFromText(rawBase).replace(/"/g, '').trim() : rawBase;
+    const base = isAstro
+        ? stripDashesFromText(rawBase).replace(/[\u0000-\u001F\u007F-\u009F"]/g, '').trim()
+        : rawBase;
 
     const wantKp = kp && index % 2 === 0;
     if (!wantKp) return base || `Blog image ${index + 1}`;
@@ -650,29 +875,141 @@ ${draftForTranslation}`;
 }
 
 // ─── Astro Post-Check (Dashes, Truth Guardrail & HTML Contract) ──────────────
-function extractVisibleTextAndAlts(html) {
-    const src = String(html || '');
+const BLOCK_BOUNDARY_TAGS = new Set([
+    'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+    'blockquote', 'pre', 'div', 'figure', 'figcaption',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption',
+    'hr', 'br',
+]);
+
+const NON_VISIBLE_TEXT_TAGS = new Set(['script', 'style', 'template', 'noscript', 'svg', 'math']);
+
+function inspectAstroHtmlAst(html) {
+    const htmlStr = String(html || '');
+    const fragment = parseFragment(htmlStr);
+
+    const proseChunks = [];
+    const allVisibleChunks = [];
     const alts = [];
-    for (const m of src.matchAll(/<([a-zA-Z][a-zA-Z0-9:]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
-        for (const attr of tokenizeHtmlAttributes(m[2])) {
-            if (attr.name === 'alt' || attr.name === 'title' || attr.name === 'aria-label') {
-                alts.push(decodeHtmlAttrEntities(attr.value));
+    let hasInlineStyle = false;
+    let inlineStyleSample = 'style=';
+    let hasInnerH1 = false;
+    let hasWrapperDiv = false;
+    let hasUnsafeAttrOrTag = false;
+
+    const walk = (node, { inCode = false, inHidden = false } = {}) => {
+        if (!node) return;
+        if (node.nodeName === '#document-fragment' || node.nodeName === '#document') {
+            for (const c of node.childNodes || []) walk(c, { inCode, inHidden });
+            return;
+        }
+        if (node.nodeName === '#comment' || node.nodeName === '#documentType') {
+            return;
+        }
+        if (node.nodeName === '#text') {
+            if (!inHidden) {
+                allVisibleChunks.push(node.value);
+                if (!inCode) {
+                    proseChunks.push(node.value);
+                }
+            }
+            return;
+        }
+
+        const tag = String(node.tagName || node.nodeName || '').toLowerCase();
+        const isForeign = Boolean(node.namespaceURI && node.namespaceURI !== HTML_NS);
+
+        if (tag === 'h1') hasInnerH1 = true;
+        if (tag === 'div') hasWrapperDiv = true;
+
+        if (isForeign || DROP_WITH_CONTENT_TAGS.has(tag)) {
+            if (tag !== 'h1') hasUnsafeAttrOrTag = true;
+        } else if (!ALLOWED_ASTRO_TAGS.has(tag) && tag !== 'div' && tag !== 'span') {
+            // Custom, hyphenated (<x-foo>), or namespaced (<o:p>) elements are not allowed in clean Astro output
+            hasUnsafeAttrOrTag = true;
+        }
+
+        for (const attr of node.attrs || []) {
+            const aName = String(attr.name || '').toLowerCase();
+            if (aName === 'alt' || aName === 'title' || aName === 'aria-label') {
+                alts.push(normalizeHtmlEntities(attr.value));
+            }
+            if (aName === 'style') {
+                hasInlineStyle = true;
+                inlineStyleSample = `<${tag} style="${attr.value}">`;
+            } else if (
+                aName.startsWith('on') ||
+                aName === 'srcdoc' ||
+                aName === 'formaction' ||
+                ((aName === 'href' || aName === 'src') && !sanitizeAstroUrl(aName, attr.value))
+            ) {
+                hasUnsafeAttrOrTag = true;
+            }
+        }
+
+        const isBlock = BLOCK_BOUNDARY_TAGS.has(tag);
+        if (isBlock && !inHidden) {
+            proseChunks.push('\n');
+            allVisibleChunks.push('\n');
+        }
+
+        const nextInCode = inCode || tag === 'code' || tag === 'pre';
+        const nextInHidden = inHidden || isForeign || NON_VISIBLE_TEXT_TAGS.has(tag);
+
+        if (tag === 'template' && node.content) {
+            walk(node.content, { inCode: true, inHidden: true });
+        }
+        for (const c of node.childNodes || []) {
+            walk(c, { inCode: nextInCode, inHidden: nextInHidden });
+        }
+
+        if (isBlock && !inHidden) {
+            proseChunks.push('\n');
+            allVisibleChunks.push('\n');
+        }
+    };
+
+    walk(fragment);
+
+    // Also inspect closing tags for trailing attributes (L1: e.g. </p style="color:red" onclick="x">),
+    // which HTML5 parsers discard during tree construction but violate strict HTML/CSP grep contracts.
+    for (const m of htmlStr.matchAll(/<\/([a-zA-Z][^\s/>]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+        const rawRest = m[2] || '';
+        const endAttrs = tokenizeHtmlAttributes(rawRest);
+        if (endAttrs.length > 0) {
+            for (const attr of endAttrs) {
+                if (attr.name === 'style') {
+                    hasInlineStyle = true;
+                    inlineStyleSample = m[0];
+                } else {
+                    hasUnsafeAttrOrTag = true;
+                }
             }
         }
     }
-    const visibleText = src
-        .replace(/<!--[\s\S]*?-->/g, ' ')
-        .replace(/<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
-        .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ');
-    return { visibleText, alts };
+
+    return {
+        visibleProse: normalizeHtmlEntities(proseChunks.join('')),
+        allVisibleText: normalizeHtmlEntities(allVisibleChunks.join('')),
+        alts,
+        hasInlineStyle,
+        inlineStyleSample,
+        hasInnerH1,
+        hasWrapperDiv,
+        hasUnsafeAttrOrTag,
+    };
 }
+
+const POSTCHECK_DASH_RE = new RegExp(`${UNICODE_DASH_RE_SRC}|[ \\t]+-+[ \\t]+|--+`);
 
 /**
  * Audit Astro article HTML + metadata for:
- * - Stray em/en dashes, dash HTML entities, or spaced-hyphen punctuation (in copy, meta, or alt text)
+ * - Stray em/en/Unicode dashes, numeric/named/cp1252 dash entities (with or without ';'), or spaced-hyphen punctuation
+ *   (in non-code prose copy, metadata, or image alt/title/aria-label attributes)
  * - Unverified / forbidden CeleriTech claims (S/4HANA, invented currency prices, fixed timeline promises,
  *   unverified customer/company counts, unverified partner tiers, FDA/FSMA compliance guarantees)
- * - Astro HTML contract violations (inline style=, inner <h1>, wrapper <div>, unsafe tags/handlers)
+ * - Astro HTML contract violations (inline style=, inner <h1>, wrapper <div>, custom/active tags, unsafe URLs, end-tag attrs)
  */
 export function checkAstroContent({
     html = '',
@@ -690,39 +1027,36 @@ export function checkAstroContent({
         });
     };
 
-    const { visibleText, alts } = extractVisibleTextAndAlts(html);
+    const inspected = inspectAstroHtmlAst(html);
     const metaSurfaces = [
-        { label: 'title', text: String(title || '') },
-        { label: 'metaTitle', text: String(metaTitle || '') },
-        { label: 'metaDescription', text: String(metaDescription || '') },
+        { label: 'title', text: normalizeHtmlEntities(String(title || '')) },
+        { label: 'metaTitle', text: normalizeHtmlEntities(String(metaTitle || '')) },
+        { label: 'metaDescription', text: normalizeHtmlEntities(String(metaDescription || '')) },
     ];
-    const dashRe = /[\u2013\u2014\u2015]|&(?:mdash|ndash|#8211|#8212|#8213|#x2013|#x2014|#x2015);|[ \t]+-+[ \t]+|--+/i;
 
-    // 1. Dash checks across body copy, metadata, and image alt attributes
-    const bodyDashMatch = visibleText.match(dashRe) || String(html || '').match(HTML_DASH_ENTITY_RE);
+    // 1. Dash checks across body prose (excluding <code>/<pre>), metadata, and image alt/title attributes
+    const bodyDashMatch = inspected.visibleProse.match(POSTCHECK_DASH_RE);
     if (bodyDashMatch) {
         addFlag('dashes', 'Body copy contains an em/en dash or spaced-hyphen punctuation.', bodyDashMatch[0], 'error');
     }
     for (const { label, text } of metaSurfaces) {
-        const m = text.match(dashRe);
+        const m = text.match(POSTCHECK_DASH_RE);
         if (m) {
             addFlag('dashes', `${label} contains an em/en dash or spaced-hyphen punctuation.`, `${label}: ${text}`, 'error');
         }
     }
-    for (const alt of alts) {
-        const m = alt.match(dashRe);
+    for (const alt of inspected.alts) {
+        const m = alt.match(POSTCHECK_DASH_RE);
         if (m) {
             addFlag('dashes', 'Image alt/title text contains an em/en dash or spaced-hyphen punctuation.', alt, 'error');
         }
     }
 
-    // Combined plain text for truth-guardrail checks
+    // Combined plain text (including <code>/<pre>) for truth-guardrail checks
     const combinedText = [
-        title,
-        metaTitle,
-        metaDescription,
-        visibleText,
-        ...alts,
+        ...metaSurfaces.map(s => s.text),
+        inspected.allVisibleText,
+        ...inspected.alts,
     ].filter(Boolean).join('\n');
 
     // 2. Truth Guardrail checks
@@ -772,40 +1106,17 @@ export function checkAstroContent({
         }
     }
 
-    // 3. Astro HTML contract checks (quote-aware & HTML5 '/' attribute-separator aware)
-    const htmlStr = String(html || '');
-    let hasInlineStyle = false;
-    let inlineStyleSample = 'style=';
-    let hasUnsafeAttrOrTag = /<\/?(?:script|iframe|form|input|style|object|embed|svg|math|applet|template|noscript|button|textarea|select|link|meta|base)(?:[\s/>]|$)/i.test(htmlStr);
-
-    for (const m of htmlStr.matchAll(/<([a-zA-Z][a-zA-Z0-9:]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
-        const rawRest = m[2] || '';
-        if (rawRest && !/^[\s/]/.test(rawRest)) continue;
-        for (const attr of tokenizeHtmlAttributes(rawRest)) {
-            if (attr.name === 'style') {
-                hasInlineStyle = true;
-                inlineStyleSample = m[0];
-            } else if (
-                attr.name.startsWith('on') ||
-                attr.name === 'srcdoc' ||
-                attr.name === 'formaction' ||
-                ((attr.name === 'href' || attr.name === 'src') && isUnsafeUrlValue(attr.value))
-            ) {
-                hasUnsafeAttrOrTag = true;
-            }
-        }
+    // 3. Astro HTML contract checks
+    if (inspected.hasInlineStyle) {
+        addFlag('inline_style', 'HTML contains inline style="..." attributes blocked by Astro CSP.', inspected.inlineStyleSample, 'error');
     }
-
-    if (hasInlineStyle) {
-        addFlag('inline_style', 'HTML contains inline style="..." attributes blocked by Astro CSP.', inlineStyleSample, 'error');
-    }
-    if (/<h1(?:[\s/>]|$)/i.test(htmlStr)) {
+    if (inspected.hasInnerH1) {
         addFlag('inner_h1', 'HTML body contains an inner <h1> tag (duplicates Astro page header H1).', '<h1>', 'error');
     }
-    if (/<div(?:[\s/>]|$)/i.test(htmlStr)) {
+    if (inspected.hasWrapperDiv) {
         addFlag('wrapper_div', 'HTML body contains wrapper <div> tags.', '<div>', 'error');
     }
-    if (hasUnsafeAttrOrTag) {
+    if (inspected.hasUnsafeAttrOrTag) {
         addFlag('unsafe_html', 'HTML body contains disallowed active tags, scripts, or event handlers.', 'unsafe_html', 'error');
     }
 
@@ -1165,9 +1476,9 @@ async function fetchAuthoredBlogPosts(fetchFn, { repo, ref, token, timeoutMs = 1
  * Degrades gracefully to [] on missing credentials or network errors.
  */
 export async function fetchAstroLinkCatalog({
-    repo = process.env.ASTRO_GITHUB_REPO || process.env.GITHUB_REPO || DEFAULT_ASTRO_REPO,
-    ref = process.env.ASTRO_GITHUB_REF || process.env.GITHUB_REF_NAME || DEFAULT_ASTRO_REF,
-    token = process.env.ASTRO_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '',
+    repo = process.env.ASTRO_GITHUB_REPO || DEFAULT_ASTRO_REPO,
+    ref = process.env.ASTRO_GITHUB_REF || DEFAULT_ASTRO_REF,
+    token = process.env.ASTRO_GITHUB_TOKEN || '',
     fetchFn = globalThis.fetch,
     cache = null,
     ttlMs = DEFAULT_CATALOG_TTL_MS,
