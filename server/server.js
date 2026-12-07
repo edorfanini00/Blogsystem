@@ -10,6 +10,23 @@ import nodemailer from 'nodemailer';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import { createRequire } from 'module';
+import {
+    resolveOutputStyle,
+    stripDashesFromText,
+    stripDashesInHtml,
+    escapeHtmlAttr,
+    extractAstroTitle,
+    sanitizeAstroHtml,
+    buildImageAlt,
+    parseImageDimensions,
+    buildAstroPerplexityMessages,
+    buildAstroSystemPrompt,
+    buildAstroUserPrompt,
+    buildAstroTranslationPrompt,
+    checkAstroContent,
+    fetchAstroLinkCatalog,
+    filterAstroLinkCatalog,
+} from './astroWriter.js';
 // @vercel/blob/client is loaded lazily to avoid hanging in local dev
 let generateClientTokenFromReadWriteToken;
 const require = createRequire(import.meta.url);
@@ -369,7 +386,7 @@ const perplexity = new OpenAI({
 });
 
 // ─── Perplexity Research ─────────────────────────────────────────
-async function runPerplexityResearch(keywords, description, customization = {}) {
+async function runPerplexityResearch(keywords, description, customization = {}, { outputStyle = 'wordpress' } = {}) {
     const apiKey = process.env.PERPLEXITY_API_KEY;
     if (!apiKey || apiKey === 'your_perplexity_api_key') {
         console.warn('⚠ Perplexity API key not set, skipping research');
@@ -379,9 +396,9 @@ async function runPerplexityResearch(keywords, description, customization = {}) 
     try {
         console.log('🔍 Running Perplexity deep SEO/GEO research…');
 
-        const response = await perplexity.chat.completions.create({
-            model: 'sonar',
-            messages: [
+        const messages = outputStyle === 'astro'
+            ? buildAstroPerplexityMessages(keywords, description, customization)
+            : [
                 {
                     role: 'system',
                     content: `You are an elite SEO strategist, audience researcher, and Generative Engine Optimization (GEO) specialist. Your job is to produce a comprehensive research brief that will inform the creation of highly targeted, search-dominating blog content.
@@ -444,7 +461,11 @@ Include GEO optimization recommendations — what makes content get cited by AI 
 Focus specifically on the ${customization.target || 'general'} audience and ${customization.product || 'general'} industry.
 Be extremely specific and actionable.`
                 }
-            ],
+            ];
+
+        const response = await perplexity.chat.completions.create({
+            model: 'sonar',
+            messages,
             max_tokens: 4000,
         }, { timeout: 55000, maxRetries: 1 });
 
@@ -866,22 +887,24 @@ async function generateOnePagerImage(prompt) {
     });
 }
 
-function injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase = '') {
+function injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase = '', { outputStyle = 'wordpress' } = {}) {
     if (!uploadedImages.length) return htmlContent;
 
+    const isAstro = outputStyle === 'astro';
     const imgStyle = 'width:100%;height:auto;margin:32px 0 24px;display:block;border-radius:12px;';
-    const kp = (focusKeyphrase || '').replace(/"/g, '').trim();
     // Yoast wants the keyphrase in SOME image alts, but flags it when nearly all of
     // them have it ("that's a bit much") — so only weave it into every other image.
-    const buildAlt = (sectionTitle, image, index) => {
-        const base = (sectionTitle || image.alt || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
-        const wantKp = kp && index % 2 === 0;
-        if (!wantKp) return base || `Blog image ${index + 1}`;
-        if (!base) return index === 0 ? kp : `${kp} — illustration ${index + 1}`;
-        return base.toLowerCase().includes(kp.toLowerCase()) ? base : `${base} — ${kp}`;
+    const buildAlt = (sectionTitle, image, index) =>
+        buildImageAlt(sectionTitle, image, index, focusKeyphrase, { outputStyle });
+    const buildImgTag = (image, sectionTitle, index) => {
+        if (isAstro) {
+            const width = Number(image?.width) > 0 ? Number(image.width) : 1280;
+            const height = Number(image?.height) > 0 ? Number(image.height) : 720;
+            const safeAlt = escapeHtmlAttr(buildAlt(sectionTitle, image, index));
+            return `\n<figure><img src="${image.url}" alt="${safeAlt}" width="${width}" height="${height}" loading="lazy" decoding="async" /></figure>\n`;
+        }
+        return `\n<img src="${image.url}" alt="${buildAlt(sectionTitle, image, index)}" style="${imgStyle}" />\n`;
     };
-    const buildImgTag = (image, sectionTitle, index) =>
-        `\n<img src="${image.url}" alt="${buildAlt(sectionTitle, image, index)}" style="${imgStyle}" />\n`;
 
     if (h2Matches.length > 0) {
         const insertionPoints = [];
@@ -901,6 +924,17 @@ function injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectio
 
     const unusedImages = uploadedImages.slice();
     let updatedHtml = htmlContent;
+
+    if (isAstro) {
+        const firstParaMatch = updatedHtml.match(/<p\b[^>]*>[\s\S]*?<\/p>/i);
+        if (firstParaMatch) {
+            const insertPos = firstParaMatch.index + firstParaMatch[0].length;
+            const imgTags = unusedImages.map((image, index) => buildImgTag(image, sectionTitles[index], index)).join('');
+            updatedHtml = updatedHtml.slice(0, insertPos) + imgTags + updatedHtml.slice(insertPos);
+            console.log(`🖼 Injected ${unusedImages.length} images into Astro blog HTML after opening paragraph (no H2 headings found)`);
+            return updatedHtml;
+        }
+    }
 
     const h1Match = updatedHtml.match(/<h1[^>]*>[\s\S]*?<\/h1>/i);
     if (h1Match) {
@@ -1000,13 +1034,21 @@ function slugify(str) {
 }
 
 // ─── Parse SEO meta from HTML content ────────────────────────────
-function parseSeoMeta(content, fallbackKeyphrase = '') {
+function parseSeoMeta(content, fallbackKeyphrase = '', { outputStyle = 'wordpress' } = {}) {
+    const isAstro = outputStyle === 'astro';
     let seoTitle = content.match(/<!--\s*SEO_TITLE:\s*(.+?)\s*-->/)?.[1] || '';
     let metaDesc = content.match(/<!--\s*META_DESC:\s*(.+?)\s*-->/)?.[1] || '';
-    const seoKeywords = content.match(/<!--\s*SEO_KEYWORDS:\s*(.+?)\s*-->/)?.[1]?.split(',').map(k => k.trim()).filter(Boolean) || [];
+    let seoKeywords = content.match(/<!--\s*SEO_KEYWORDS:\s*(.+?)\s*-->/)?.[1]?.split(',').map(k => k.trim()).filter(Boolean) || [];
 
     // Focus keyphrase: explicit comment → first SEO keyword → caller fallback
-    const focusKeyphrase = (content.match(/<!--\s*FOCUS_KEYPHRASE:\s*(.+?)\s*-->/)?.[1] || seoKeywords[0] || fallbackKeyphrase || '').trim();
+    let focusKeyphrase = (content.match(/<!--\s*FOCUS_KEYPHRASE:\s*(.+?)\s*-->/)?.[1] || seoKeywords[0] || fallbackKeyphrase || '').trim();
+
+    if (isAstro) {
+        seoTitle = stripDashesFromText(seoTitle).trim();
+        metaDesc = stripDashesFromText(metaDesc).trim();
+        focusKeyphrase = stripDashesFromText(focusKeyphrase).trim();
+        seoKeywords = seoKeywords.map(k => stripDashesFromText(k).trim()).filter(Boolean);
+    }
 
     // Slug: explicit comment → slugified focus keyphrase
     const rawSlug = content.match(/<!--\s*SLUG:\s*(.+?)\s*-->/)?.[1] || '';
@@ -1086,8 +1128,9 @@ function sanitizeArticleLinks(html, { siteUrl = process.env.WORDPRESS_URL, allow
 // Skips matches that land inside a tag, inside an existing <a>, or in headings
 // (only paragraph content is scanned). Returns the new HTML, or null if the
 // anchor couldn't be placed safely.
-function linkAnchorInParagraphs(html, anchor, url) {
+function linkAnchorInParagraphs(html, anchor, url, { outputStyle = 'wordpress' } = {}) {
     let done = false;
+    const isAstro = outputStyle === 'astro';
     const out = html.replace(/<p\b[^>]*>[\s\S]*?<\/p>/gi, (para) => {
         if (done) return para;
         const idx = para.toLowerCase().indexOf(anchor.toLowerCase());
@@ -1099,7 +1142,10 @@ function linkAnchorInParagraphs(html, anchor, url) {
         if ((before.match(/<a\b/gi) || []).length > (before.match(/<\/a>/gi) || []).length) return para;
         done = true;
         const original = para.slice(idx, idx + anchor.length);
-        return `${before}<a href="${url}" style="color:#FF8300;text-decoration:underline;font-weight:600;">${original}</a>${para.slice(idx + anchor.length)}`;
+        const linkTag = isAstro
+            ? `<a href="${url}">${original}</a>`
+            : `<a href="${url}" style="color:#FF8300;text-decoration:underline;font-weight:600;">${original}</a>`;
+        return `${before}${linkTag}${para.slice(idx + anchor.length)}`;
     });
     return done ? out : null;
 }
@@ -1107,23 +1153,47 @@ function linkAnchorInParagraphs(html, anchor, url) {
 // Instead of having the model re-emit the entire article (slow — output tokens
 // dominate LLM latency, and long posts blew the time budget), it returns a tiny
 // JSON list of anchor-phrase → catalog-URL pairs and we splice the links in here.
-async function insertNetworkLinks(htmlContent, { focusKeyphrase = '', internalTargets = [] } = {}) {
+async function insertNetworkLinks(
+    htmlContent,
+    {
+        focusKeyphrase = '',
+        internalTargets = [],
+        outputStyle = 'wordpress',
+        callClaudeFn = callClaude,
+    } = {},
+) {
     if (!internalTargets || internalTargets.length === 0) return htmlContent;
 
+    const isAstro = outputStyle === 'astro';
     // Cap the catalog we send to the model so the prompt stays lean.
     const catalog = internalTargets.slice(0, 25);
     const catalogList = catalog
-        .map((t, i) => `${i + 1}. "${t.title}" → ${t.url}${t.excerpt ? `\n   (about: ${t.excerpt})` : ''}`)
+        .map((t, i) => {
+            const kindTag = isAstro && t.family ? ` [${t.family}]` : '';
+            return `${i + 1}.${kindTag} "${t.title}" → ${t.url}${t.excerpt ? `\n   (about: ${t.excerpt})` : ''}`;
+        })
         .join('\n');
 
-    try {
-        const resp = await callClaude({
-            model: 'claude-sonnet-4-6',
-            max_tokens: 1000,
-            temperature: 0.2,
-            messages: [{
-                role: 'user',
-                content: `You are an SEO interlinking specialist building a connected network of blog posts.
+    const promptContent = isAstro
+        ? `You are an SEO interlinking specialist connecting a CeleriTech article to matching-language buyer guides, product/service pages, and related articles.
+
+Below is an HTML blog post (focus topic: "${focusKeyphrase}"). Underneath it is a CATALOG of live internal pages in the SAME LANGUAGE on the Astro site.
+
+Your job: pick 2 to 5 high-fit internal targets — prioritizing relevant buyer guides ([guide]) and commercial solution/service/industry pages ([product], [service], [industry]) first, plus related articles ([article]) — and choose existing phrases in the article's body <p> paragraphs as natural anchor text.
+
+STRICT RULES:
+- Return ONLY a JSON array (no markdown, no commentary) of at most 5 objects: [{"anchor": "...", "url": "..."}]
+- "anchor" must be a natural phrase of 2-8 words copied VERBATIM (exact characters, including accents) from a body <p> paragraph of the article — never from headings, image alt text, or comments, and never text already inside an <a> tag.
+- "url" must be copied VERBATIM from the catalog below. NEVER invent, guess, modify, or shorten a URL.
+- Use each URL at most once, and each anchor phrase at most once.
+- Only if NO catalog page is genuinely relevant, return [].
+
+CATALOG OF SAME-LANGUAGE ASTRO PAGES:
+${catalogList}
+
+HTML ARTICLE:
+${htmlContent}`
+        : `You are an SEO interlinking specialist building a connected network of blog posts.
 
 Below is an HTML blog post (focus keyphrase: "${focusKeyphrase}"). Underneath it is a CATALOG of OTHER existing posts on the same site.
 
@@ -1142,7 +1212,16 @@ CATALOG OF EXISTING POSTS:
 ${catalogList}
 
 HTML ARTICLE:
-${htmlContent}`,
+${htmlContent}`;
+
+    try {
+        const resp = await callClaudeFn({
+            model: 'claude-sonnet-4-6',
+            max_tokens: 1000,
+            temperature: 0.2,
+            messages: [{
+                role: 'user',
+                content: promptContent,
             }],
         }, { timeoutMs: 60000, maxRetries: 1 });
 
@@ -1164,7 +1243,7 @@ ${htmlContent}`,
             const url = catalogByNorm.get(normalize(pair?.url));
             if (!anchor || anchor.length < 3 || !url) continue;
             if (usedUrls.has(url) || usedAnchors.has(anchor.toLowerCase())) continue;
-            const linked = linkAnchorInParagraphs(out, anchor, url);
+            const linked = linkAnchorInParagraphs(out, anchor, url, { outputStyle });
             if (linked) {
                 out = linked;
                 added++;
@@ -1180,12 +1259,43 @@ ${htmlContent}`,
     }
 }
 
+const astroCatalogRedisCache = useKV ? {
+    async get(key) {
+        const r = getRedis();
+        await r.connect().catch(() => { });
+        const raw = await r.get(key);
+        return raw ? JSON.parse(raw) : null;
+    },
+    async set(key, value, ttlSeconds) {
+        const r = getRedis();
+        await r.connect().catch(() => { });
+        await r.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+    },
+} : null;
+
 // ─── Core blog generation pipeline ───────────────────────────────
 // Shared by the job-based route (primary) and the SSE route (legacy fallback).
 // Reports progress through `onProgress(step, total, message)` and returns the
 // full result payload; throws on fatal errors.
-async function generateBlogCore(body, { onProgress = () => { }, isCancelled = () => false } = {}) {
+async function generateBlogCore(
+    body,
+    {
+        onProgress = () => { },
+        isCancelled = () => false,
+        outputStyle: outputStyleOverride,
+        deps = {},
+    } = {},
+) {
     const sendProgress = (step, total, message) => { try { onProgress(step, total, message); } catch { /* progress reporting must never kill the run */ } };
+    const outputStyle = resolveOutputStyle(outputStyleOverride);
+    const isAstro = outputStyle === 'astro';
+
+    const perplexityFn = deps.runPerplexityResearch || runPerplexityResearch;
+    const claudeFn = deps.callClaude || callClaude;
+    const generateImageFn = deps.generateBlogImage || generateBlogImage;
+    const uploadWpImageFn = deps.uploadImageToWordPress || uploadImageToWordPress;
+    const fetchWpPostsFn = deps.fetchWordPressPosts || fetchWordPressPosts;
+    const fetchAstroCatalogFn = deps.fetchAstroLinkCatalog || fetchAstroLinkCatalog;
 
     // Global time budget. Vercel kills the function at maxDuration (800s); we finish
     // well before that so the caller always gets a terminal result/error.
@@ -1218,11 +1328,13 @@ async function generateBlogCore(body, { onProgress = () => { }, isCancelled = ()
             tone: toneLabels[tone] || tone || 'Professional',
         };
 
-        console.log(`\n🚀 Generating blog: "${keywords}" (~${wordCount} words) [${customization.target} | ${customization.tone} | lang: ${language || 'english'}]`);
+        console.log(`\n🚀 Generating blog: "${keywords}" (~${wordCount} words) [${customization.target} | ${customization.tone} | lang: ${language || 'english'} | style: ${outputStyle}]`);
 
         // Step 1: Perplexity research
         sendProgress(1, TOTAL_STEPS, 'Researching target audience & SEO keywords…');
-        const research = await runPerplexityResearch(keywords, description, customization);
+        const research = isAstro
+            ? await perplexityFn(keywords, description, customization, { outputStyle })
+            : await perplexityFn(keywords, description, customization);
         const researchInsights = research?.brief || null;
         const verifiedSources = research?.sources || [];
         if (researchInsights) {
@@ -1231,7 +1343,9 @@ async function generateBlogCore(body, { onProgress = () => { }, isCancelled = ()
 
         // Step 2: Write blog first (no images)
         sendProgress(2, TOTAL_STEPS, 'Writing SEO-optimized blog with Claude…');
-        const systemPrompt = buildSystemPrompt(keywords, description, wordCount, researchInsights, [], customization, verifiedSources);
+        const systemPrompt = isAstro
+            ? buildAstroSystemPrompt(keywords, description, wordCount, researchInsights, [], customization, verifiedSources)
+            : buildSystemPrompt(keywords, description, wordCount, researchInsights, [], customization, verifiedSources);
 
         // Scale the output budget and per-attempt timeout with the requested length.
         // A styled 5,000-word HTML post needs ~15k output tokens and normally takes
@@ -1248,14 +1362,18 @@ async function generateBlogCore(body, { onProgress = () => { }, isCancelled = ()
             Math.max(120000, Math.floor((timeLeft() - 60000) / 2)),
         );
 
-        const message = await callClaude({
+        const userPromptContent = isAstro
+            ? buildAstroUserPrompt({ keywords, description, wordCount, language })
+            : `Write the blog post now as valid, styled HTML. Make it approximately ${wordCount} words. Topic: ${keywords}. Context: ${description}.${language === 'spanish' ? ' IMPORTANT: Write the ENTIRE blog in Spanish. All headings, body text, callout badges, CTA — everything must be in Spanish.' : ' IMPORTANT: Write the ENTIRE blog in ENGLISH. Even if the topic, keywords, or description are provided in another language (e.g. Spanish), you MUST write the blog entirely in English. All headings, body text, callout badges, CTA — everything must be in English.'} Write naturally and conversationally: vary your sentence length, use synonyms and different word forms instead of repeating the same keyword, and make every paragraph flow into the next. Do not keyword-stuff. NON-NEGOTIABLE: the exact focus keyphrase must appear in the body text at least ${Math.max(5, Math.round(wordCount / 170))} separate times (count them before finishing — SEO tooling rejects the article below that count), spread across the article, at most once per paragraph. Remember: output ONLY the HTML, no markdown, no code fences. Do NOT include any <img> tags — images will be added separately.`;
+
+        const message = await claudeFn({
             model: 'claude-sonnet-4-6',
             max_tokens: writeMaxTokens,
-            temperature: 0.85,
+            temperature: isAstro ? 0.5 : 0.85,
             messages: [
                 {
                     role: 'user',
-                    content: `Write the blog post now as valid, styled HTML. Make it approximately ${wordCount} words. Topic: ${keywords}. Context: ${description}.${language === 'spanish' ? ' IMPORTANT: Write the ENTIRE blog in Spanish. All headings, body text, callout badges, CTA — everything must be in Spanish.' : ' IMPORTANT: Write the ENTIRE blog in ENGLISH. Even if the topic, keywords, or description are provided in another language (e.g. Spanish), you MUST write the blog entirely in English. All headings, body text, callout badges, CTA — everything must be in English.'} Write naturally and conversationally: vary your sentence length, use synonyms and different word forms instead of repeating the same keyword, and make every paragraph flow into the next. Do not keyword-stuff. NON-NEGOTIABLE: the exact focus keyphrase must appear in the body text at least ${Math.max(5, Math.round(wordCount / 170))} separate times (count them before finishing — SEO tooling rejects the article below that count), spread across the article, at most once per paragraph. Remember: output ONLY the HTML, no markdown, no code fences. Do NOT include any <img> tags — images will be added separately.`,
+                    content: userPromptContent,
                 },
             ],
             system: systemPrompt,
@@ -1266,12 +1384,21 @@ async function generateBlogCore(body, { onProgress = () => { }, isCancelled = ()
 
         // Strip any link the writer added that we can't vouch for. Verified research
         // sources stay (Yoast wants outbound links); internal network links are added
-        // in a separate step below from the WordPress API.
-        htmlContent = sanitizeArticleLinks(htmlContent, { allowedUrls: verifiedSources.map(s => s.url) });
+        // in a separate step below from the WordPress API (or Astro catalog in astro mode).
+        htmlContent = isAstro
+            ? sanitizeArticleLinks(htmlContent, { siteUrl: null, allowedUrls: verifiedSources.map(s => s.url) })
+            : sanitizeArticleLinks(htmlContent, { allowedUrls: verifiedSources.map(s => s.url) });
 
         // Parse SEO meta up-front so the focus keyphrase can drive image alt text + internal links.
-        const seo = parseSeoMeta(htmlContent, keywords);
-        const focusKeyphrase = seo.focusKeyphrase || (keywords || '').split(',')[0].trim();
+        const seo = isAstro
+            ? parseSeoMeta(htmlContent, keywords, { outputStyle })
+            : parseSeoMeta(htmlContent, keywords);
+        const focusKeyphrase = isAstro
+            ? stripDashesFromText(seo.focusKeyphrase || (keywords || '').split(',')[0].trim()).trim()
+            : (seo.focusKeyphrase || (keywords || '').split(',')[0].trim());
+        const extractedAstroTitle = isAstro
+            ? extractAstroTitle(htmlContent, seo.seoTitle || keywords)
+            : null;
         console.log(`🎯 Focus keyphrase: "${focusKeyphrase}" | slug: "${seo.slug}"`);
 
         // Kick off the Spanish translation NOW (if requested), in parallel with image
@@ -1283,14 +1410,9 @@ async function generateBlogCore(body, { onProgress = () => { }, isCancelled = ()
         if (language === 'both') {
             console.log('🌐 Starting Spanish translation in parallel with image generation…');
             const draftForTranslation = htmlContent;
-            translationPromise = callClaude({
-                model: 'claude-sonnet-4-6',
-                // Translation output is the same size as the article itself, so it
-                // needs the same generous token/time budget as the writing step.
-                max_tokens: Math.max(writeMaxTokens, 16384),
-                messages: [{
-                    role: 'user',
-                    content: `Translate the following HTML blog post to Spanish.
+            const translationPrompt = isAstro
+                ? buildAstroTranslationPrompt(draftForTranslation)
+                : `Translate the following HTML blog post to Spanish.
 
 The blog content below may be in English or possibly already partially in another language. Regardless of the input language:
 - Your output MUST be 100% in Spanish
@@ -1307,7 +1429,16 @@ CRITICAL RULES:
 
 Here is the HTML to translate:
 
-${draftForTranslation}`,
+${draftForTranslation}`;
+
+            translationPromise = claudeFn({
+                model: 'claude-sonnet-4-6',
+                // Translation output is the same size as the article itself, so it
+                // needs the same generous token/time budget as the writing step.
+                max_tokens: Math.max(writeMaxTokens, 16384),
+                messages: [{
+                    role: 'user',
+                    content: translationPrompt,
                 }],
             }, { timeoutMs: Math.max(writeTimeoutMs, 180000), maxRetries: 1, stream: true })
                 .then(resp => resp.content[0].text.replace(/^```html?\n?/i, '').replace(/\n?```$/i, '').trim())
@@ -1317,6 +1448,17 @@ ${draftForTranslation}`,
                 });
         }
 
+        let rawEnPreCheck = null;
+        if (isAstro) {
+            rawEnPreCheck = checkAstroContent({
+                html: htmlContent,
+                title: extractedAstroTitle,
+                metaTitle: seo.seoTitle,
+                metaDescription: seo.metaDesc,
+            });
+            htmlContent = stripDashesInHtml(sanitizeAstroHtml(htmlContent));
+        }
+
         // Step 3: Analyze blog sections and create image prompts
         if (imageCount > 0) {
             sendProgress(3, TOTAL_STEPS, 'Analyzing blog sections for image generation…');
@@ -1324,13 +1466,15 @@ ${draftForTranslation}`,
 
         // Extract H2 headings from the blog
         const h2Matches = [...htmlContent.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
-        const sectionTitles = h2Matches.map(m => m[1].replace(/<[^>]+>/g, '').trim());
+        const sectionTitles = h2Matches.map(m =>
+            (isAstro ? m[1].replace(/<\/?[a-zA-Z][^>]*>/g, '') : m[1].replace(/<[^>]+>/g, '')).trim(),
+        );
 
         let imagePrompts = [];
         if (imageCount > 0 && sectionTitles.length >= imageCount) {
             // Use Claude to create context-specific prompts from the actual blog sections
             try {
-                const promptGenResponse = await callClaude({
+                const promptGenResponse = await claudeFn({
                     model: 'claude-sonnet-4-6',
                     max_tokens: 1024,
                     messages: [{
@@ -1417,22 +1561,45 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
             }
             sendProgress(4 + i, TOTAL_STEPS, `Generating image ${i + 1} of ${imagePrompts.length} for section: "${sectionTitles[i] || 'blog'}"…`);
             console.log(`🎨 Image ${i + 1}/${imagePrompts.length}: "${imagePrompts[i].slice(0, 80)}…"`);
-            const img = await withTimeout(generateBlogImage(imagePrompts[i]), PER_IMAGE_TIMEOUT_MS);
+            const img = await withTimeout(generateImageFn(imagePrompts[i]), PER_IMAGE_TIMEOUT_MS);
             if (img) {
-                if (hasWpCredentials) {
+                // In astro mode, strictly skip WordPress media upload even if WP credentials exist.
+                if (hasWpCredentials && !isAstro) {
                     console.log(`📤 Uploading image ${i + 1} to WordPress…`);
-                    const wpImage = await uploadImageToWordPress(img, imagePrompts[i], `blog-${Date.now()}-${i}`);
+                    const wpImage = await uploadWpImageFn(img, imagePrompts[i], `blog-${Date.now()}-${i}`);
                     if (wpImage) {
                         uploadedImages.push(wpImage);
                         continue;
                     }
                 }
-                // If no WP or upload failed, create a data URL
+                // If no WP, astro mode, or WP upload failed, keep local data URL / image metadata
                 if (img.buffer) {
                     const dataUrl = `data:${img.mimeType};base64,${img.buffer.toString('base64')}`;
-                    uploadedImages.push({ url: dataUrl, alt: img.alt });
+                    if (isAstro) {
+                        const dims = parseImageDimensions(img.buffer, {
+                            width: Number(img.width) > 0 ? Number(img.width) : 1280,
+                            height: Number(img.height) > 0 ? Number(img.height) : 720,
+                        });
+                        uploadedImages.push({
+                            url: dataUrl,
+                            alt: stripDashesFromText(img.alt),
+                            width: dims.width,
+                            height: dims.height,
+                        });
+                    } else {
+                        uploadedImages.push({ url: dataUrl, alt: img.alt });
+                    }
                 } else if (img.url) {
-                    uploadedImages.push({ url: img.url, alt: img.alt });
+                    if (isAstro) {
+                        uploadedImages.push({
+                            url: img.url,
+                            alt: stripDashesFromText(img.alt),
+                            width: Number(img.width) > 0 ? Number(img.width) : 1280,
+                            height: Number(img.height) > 0 ? Number(img.height) : 720,
+                        });
+                    } else {
+                        uploadedImages.push({ url: img.url, alt: img.alt });
+                    }
                 }
             }
         }
@@ -1449,24 +1616,39 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
 
         // Step after images: Inject images into blog HTML (alt text carries the focus keyphrase for SEO)
         sendProgress(insertStep, TOTAL_STEPS, 'Inserting images into blog…');
-        htmlContent = injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase);
+        htmlContent = isAstro
+            ? injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase, { outputStyle })
+            : injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectionTitles, focusKeyphrase);
 
         // Internal linking step: weave this post into the existing blog network for SEO.
         // The model only returns anchor/URL pairs (links are spliced in locally), so
         // this is fast — but still skip it if we're unexpectedly close to the deadline.
-        // `internalTargets` is reused below to interlink the Spanish version too.
         let internalTargets = [];
+        let astroCatalog = [];
         const linkReserveMs = 45000;
         if (timeLeft() < linkReserveMs) {
             console.log(`🔗 Skipping internal linking — ${Math.round(timeLeft() / 1000)}s left, reserving time to finish the blog`);
         } else {
             try {
                 sendProgress(insertStep, TOTAL_STEPS, 'Linking to your blog network…');
-                const networkPosts = await fetchWordPressPosts(50);
-                internalTargets = networkPosts.filter(p => p.slug !== seo.slug);
+                if (isAstro) {
+                    astroCatalog = await fetchAstroCatalogFn({ cache: astroCatalogRedisCache });
+                    const primaryLang = language === 'spanish' ? 'es' : 'en';
+                    internalTargets = filterAstroLinkCatalog(astroCatalog, {
+                        lang: primaryLang,
+                        excludeSlug: seo.slug,
+                        query: `${focusKeyphrase} ${keywords} ${extractedAstroTitle || ''}`,
+                    });
+                } else {
+                    const networkPosts = await fetchWpPostsFn(50);
+                    internalTargets = networkPosts.filter(p => p.slug !== seo.slug);
+                }
+
                 if (internalTargets.length > 0) {
                     console.log(`🔗 Found ${internalTargets.length} existing post(s) for internal linking`);
-                    htmlContent = await insertNetworkLinks(htmlContent, { focusKeyphrase, internalTargets });
+                    htmlContent = isAstro
+                        ? await insertNetworkLinks(htmlContent, { focusKeyphrase, internalTargets, outputStyle, callClaudeFn: claudeFn })
+                        : await insertNetworkLinks(htmlContent, { focusKeyphrase, internalTargets, callClaudeFn: claudeFn });
                 } else {
                     console.log('🔗 No existing network posts found — skipping internal linking');
                 }
@@ -1479,8 +1661,13 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
         sendProgress(insertStep + 1, TOTAL_STEPS, 'Extracting SEO metadata…');
         console.log(`📝 SEO Title: ${seo.seoTitle} | Focus: "${focusKeyphrase}"`);
 
-        const titleMatch = htmlContent.match(/<h1[^>]*>(.+?)<\/h1>/i);
-        const title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '') : seo.seoTitle || keywords;
+        let title;
+        if (isAstro) {
+            title = extractedAstroTitle || seo.seoTitle || stripDashesFromText(keywords).trim();
+        } else {
+            const titleMatch = htmlContent.match(/<h1[^>]*>(.+?)<\/h1>/i);
+            title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '') : seo.seoTitle || keywords;
+        }
 
         // Spanish translation step (if language is 'both'): the translation has been
         // running in parallel since the English draft was written — collect it here.
@@ -1488,6 +1675,7 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
         let spanishTitle = null;
         let spanishNotice = null;
         let spanishSeo = null;
+        let rawEsPreCheck = null;
 
         if (translationPromise) {
             sendProgress(insertStep + 2, TOTAL_STEPS, 'Finalizing Spanish version…');
@@ -1495,32 +1683,71 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
             spanishHtmlContent = await withTimeout(translationPromise, Math.max(5000, timeLeft() - 10000));
 
             if (spanishHtmlContent) {
-                // The Spanish version is its own page for Yoast — it needs its OWN
+                // The Spanish version is its own page for Yoast/Astro — it needs its OWN
                 // (translated) keyphrase and meta, not the English ones. The SEO
                 // comments were translated along with the article, so parse them.
-                spanishHtmlContent = sanitizeArticleLinks(spanishHtmlContent, { allowedUrls: verifiedSources.map(s => s.url) });
-                spanishSeo = parseSeoMeta(spanishHtmlContent, focusKeyphrase);
+                spanishHtmlContent = isAstro
+                    ? sanitizeArticleLinks(spanishHtmlContent, { siteUrl: null, allowedUrls: verifiedSources.map(s => s.url) })
+                    : sanitizeArticleLinks(spanishHtmlContent, { allowedUrls: verifiedSources.map(s => s.url) });
+                spanishSeo = isAstro
+                    ? parseSeoMeta(spanishHtmlContent, focusKeyphrase, { outputStyle })
+                    : parseSeoMeta(spanishHtmlContent, focusKeyphrase);
                 // The translator sometimes keeps the English slug — the Spanish page
                 // needs its own keyphrase-bearing slug (and must not collide with the
-                // English post's slug on WordPress).
+                // English post's slug on WordPress / Astro).
                 if (!spanishSeo.slug || spanishSeo.slug === seo.slug) {
                     spanishSeo.slug = slugify(spanishSeo.focusKeyphrase) || `${seo.slug}-es`;
+                }
+
+                let extractedEsTitle = null;
+                if (isAstro) {
+                    extractedEsTitle = extractAstroTitle(spanishHtmlContent, spanishSeo.seoTitle || title);
+                    rawEsPreCheck = checkAstroContent({
+                        html: spanishHtmlContent,
+                        title: extractedEsTitle,
+                        metaTitle: spanishSeo.seoTitle,
+                        metaDescription: spanishSeo.metaDesc,
+                    });
+                    spanishHtmlContent = stripDashesInHtml(sanitizeAstroHtml(spanishHtmlContent));
                 }
 
                 // Inject the same images into the Spanish HTML (positional: after each H2),
                 // with alt text built around the Spanish keyphrase.
                 const esH2Matches = [...spanishHtmlContent.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
-                const esSectionTitles = esH2Matches.map(m => m[1].replace(/<[^>]+>/g, '').trim());
-                spanishHtmlContent = injectImagesIntoBlogHtml(spanishHtmlContent, uploadedImages, esH2Matches, esSectionTitles, spanishSeo.focusKeyphrase);
+                const esSectionTitles = esH2Matches.map(m =>
+                    (isAstro ? m[1].replace(/<\/?[a-zA-Z][^>]*>/g, '') : m[1].replace(/<[^>]+>/g, '')).trim(),
+                );
+                spanishHtmlContent = isAstro
+                    ? injectImagesIntoBlogHtml(spanishHtmlContent, uploadedImages, esH2Matches, esSectionTitles, spanishSeo.focusKeyphrase, { outputStyle })
+                    : injectImagesIntoBlogHtml(spanishHtmlContent, uploadedImages, esH2Matches, esSectionTitles, spanishSeo.focusKeyphrase);
 
-                // Interlink the Spanish version into the network too — it's a separate
-                // published page and Yoast checks it separately.
-                if (internalTargets.length > 0 && timeLeft() > 30000) {
-                    spanishHtmlContent = await insertNetworkLinks(spanishHtmlContent, { focusKeyphrase: spanishSeo.focusKeyphrase, internalTargets });
+                // Interlink the Spanish version into the network too.
+                if (isAstro) {
+                    const esTargets = filterAstroLinkCatalog(astroCatalog, {
+                        lang: 'es',
+                        excludeSlug: spanishSeo.slug,
+                        query: `${spanishSeo.focusKeyphrase} ${extractedEsTitle || ''}`,
+                    });
+                    if (esTargets.length > 0 && timeLeft() > 30000) {
+                        spanishHtmlContent = await insertNetworkLinks(spanishHtmlContent, {
+                            focusKeyphrase: spanishSeo.focusKeyphrase,
+                            internalTargets: esTargets,
+                            outputStyle,
+                            callClaudeFn: claudeFn,
+                        });
+                    }
+                    spanishTitle = extractedEsTitle || spanishSeo.seoTitle || title;
+                } else {
+                    if (internalTargets.length > 0 && timeLeft() > 30000) {
+                        spanishHtmlContent = await insertNetworkLinks(spanishHtmlContent, {
+                            focusKeyphrase: spanishSeo.focusKeyphrase,
+                            internalTargets,
+                            callClaudeFn: claudeFn,
+                        });
+                    }
+                    const spanishTitleMatch = spanishHtmlContent.match(/<h1[^>]*>(.+?)<\/h1>/i);
+                    spanishTitle = spanishTitleMatch ? spanishTitleMatch[1].replace(/<[^>]+>/g, '') : `[ES] ${title}`;
                 }
-
-                const spanishTitleMatch = spanishHtmlContent.match(/<h1[^>]*>(.+?)<\/h1>/i);
-                spanishTitle = spanishTitleMatch ? spanishTitleMatch[1].replace(/<[^>]+>/g, '') : `[ES] ${title}`;
                 console.log(`✅ Spanish translation complete: "${spanishTitle}" (keyphrase: "${spanishSeo.focusKeyphrase}")`);
             } else {
                 console.warn('⏱ Spanish translation did not finish in time — returning the English blog only.');
@@ -1528,11 +1755,42 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
             }
         }
 
+        let postCheck = null;
+        if (isAstro) {
+            // Final idempotent pass guaranteeing zero inline style, wrapper divs, inner H1s, or dashes
+            htmlContent = stripDashesInHtml(sanitizeAstroHtml(htmlContent));
+            const enCheck = checkAstroContent({
+                html: htmlContent,
+                title,
+                metaTitle: seo.seoTitle,
+                metaDescription: seo.metaDesc,
+            });
+            enCheck.hadRawDashes = Boolean(rawEnPreCheck?.flags?.some(f => f.code === 'dashes'));
+
+            let esCheck = null;
+            if (spanishHtmlContent) {
+                spanishHtmlContent = stripDashesInHtml(sanitizeAstroHtml(spanishHtmlContent));
+                esCheck = checkAstroContent({
+                    html: spanishHtmlContent,
+                    title: spanishTitle,
+                    metaTitle: spanishSeo?.seoTitle || '',
+                    metaDescription: spanishSeo?.metaDesc || '',
+                });
+                esCheck.hadRawDashes = Boolean(rawEsPreCheck?.flags?.some(f => f.code === 'dashes'));
+            }
+
+            postCheck = esCheck ? { en: enCheck, es: esCheck } : { en: enCheck };
+            const allFlags = [...enCheck.flags, ...(esCheck ? esCheck.flags : [])];
+            if (allFlags.length > 0) {
+                console.warn(`⚠ Astro post-check flagged ${allFlags.length} item(s): ${allFlags.map(f => `${f.code}("${f.match}")`).join(', ')}`);
+            }
+        }
+
         // Final step: Done
         sendProgress(TOTAL_STEPS, TOTAL_STEPS, 'Blog ready!');
         console.log(`✅ Blog generated: "${title}"`);
 
-        return {
+        const baseResult = {
             title,
             content: htmlContent,
             htmlContent,
@@ -1549,6 +1807,15 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
             spanishNotice,
             spanishSeo,
         };
+
+        if (isAstro) {
+            return {
+                ...baseResult,
+                outputStyle: 'astro',
+                postCheck,
+            };
+        }
+        return baseResult;
     }
 }
 
@@ -4803,12 +5070,22 @@ import trendRoutes from './trends/routes.js';
 app.use('/api/trends', trendRoutes);
 
 // ─── Start Server ────────────────────────────────────────────────
-if (!isVercel) {
+if (!isVercel && !process.env.BLOG_STUDIO_NO_LISTEN && !process.env.NODE_TEST_CONTEXT) {
     app.listen(PORT, () => {
         console.log(`\n✨ Celeritech Orbit Server running on http://localhost:${PORT}`);
         console.log(`   Health: http://localhost:${PORT}/api/health\n`);
     });
 }
 
+export {
+    buildSystemPrompt,
+    injectImagesIntoBlogHtml,
+    parseSeoMeta,
+    sanitizeArticleLinks,
+    linkAnchorInParagraphs,
+    insertNetworkLinks,
+    generateBlogCore,
+    slugify,
+};
 export default app;
 
