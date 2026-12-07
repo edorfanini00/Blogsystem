@@ -65,7 +65,12 @@ test('sanitizeAstroHtml strips inline styles, wrapper divs, inner h1, comments, 
         '  <iframe src="https://evil.example/frame"></iframe>',
         '  <form action="/submit"><input type="text" name="email" /></form>',
         '  <h2 style=\'color:#FF8300\' onclick="alert(1)">Blueprint and data readiness</h2>',
-        '  <p id="tight"style="color:red"onmouseover="alert(2)">Compare <a href="javascript:alert(1)" style="color:red">unsafe link</a>, <a href="&#x6a;avascript:alert(3)">encoded unsafe</a>, and <a href="/resources/sap-business-one-implementation-cost/" target="_blank" rel="noopener" style="color:#FF8300;">cost drivers</a> plus <a href="https://learning.sap.com/courses/implementing-sap-business-one" style="color:#FF8300;" rel="noopener noreferrer">SAP methodology</a>.</p>',
+        '  <p id="tight"style="color:red"onmouseover="alert(2)">Compare <a href="javascript:alert(1)" style="color:red">unsafe link</a>, <a href="&#x6a;avascript:alert(3)">encoded unsafe</a>, <a/href="&#x6a;avascript:alert(4)">slash unsafe</a>, and <a href="/resources/sap-business-one-implementation-cost/" target="_blank" rel="noopener" style="color:#FF8300;">cost drivers</a> plus <a href="https://learning.sap.com/courses/implementing-sap-business-one" style="color:#FF8300;" rel="noopener noreferrer">SAP methodology</a>.</p>',
+        '  <p/style="color:red">Slash style paragraph.</p>',
+        '  <p id="x"/style="color:red"/onclick="alert(1)">Slash chained attributes.</p>',
+        '  <p title="a > b" style="color:red" onclick="alert(1)">Quoted greater-than attribute.</p>',
+        '  <p style=>Empty unquoted style.</p>',
+        '  <svg onload="alert(1)"><circle cx="10" cy="10" r="5" /></svg><link rel="stylesheet" href="https://evil.example/x.css" />',
         '  <div class="cta-box" style="border-top:2px solid #FF8300;"><h3>Next step</h3><p>Prepare one sample item list where style="self" is discussed in prose.</p></div>',
         '</div>',
         '```',
@@ -76,14 +81,19 @@ test('sanitizeAstroHtml strips inline styles, wrapper divs, inner h1, comments, 
 
     const clean = sanitizeAstroHtml(dirtyHtml);
     assert.doesNotMatch(clean, /<h1\b/i);
-    assert.doesNotMatch(clean, /<\/?(?:div|span|script|iframe|form|input|style)\b/i);
+    assert.doesNotMatch(clean, /<\/?(?:div|span|script|iframe|form|input|style|svg|math|link|meta|base)\b/i);
     assert.doesNotMatch(clean, /<!--/);
     assert.doesNotMatch(clean, /<[^>]+(?:style\s*=|on[a-z]+\s*=|javascript:|&#x6a;)/i);
+    assert.equal(checkAstroContent({ html: clean }).ok, true);
 
-    // Semantic elements, anchor text of unwrapped unsafe link, and prose content remain intact
+    // Semantic elements, anchor text of unwrapped unsafe links, and prose content remain intact
     assert.match(clean, /^<p>Pro tip: A realistic timeline depends on scope, data quality, and testing\.<\/p>/);
     assert.match(clean, /<h2>Blueprint and data readiness<\/h2>/);
-    assert.match(clean, /<p id="tight">Compare unsafe link, encoded unsafe, and <a href="\/resources\/sap-business-one-implementation-cost\/">cost drivers<\/a>/);
+    assert.match(clean, /<p id="tight">Compare unsafe link, encoded unsafe, slash unsafe, and <a href="\/resources\/sap-business-one-implementation-cost\/">cost drivers<\/a>/);
+    assert.match(clean, /<p>Slash style paragraph\.<\/p>/);
+    assert.match(clean, /<p id="x">Slash chained attributes\.<\/p>/);
+    assert.match(clean, /<p title="a &gt; b">Quoted greater-than attribute\.<\/p>/);
+    assert.match(clean, /<p>Empty unquoted style\.<\/p>/);
     assert.match(clean, /<a href="https:\/\/learning\.sap\.com\/courses\/implementing-sap-business-one" rel="noopener noreferrer">SAP methodology<\/a>/);
     assert.match(clean, /where style="self" is discussed in prose\./);
 });
@@ -102,24 +112,26 @@ test('stripDashesFromText and stripDashesInHtml eliminate em/en dashes and space
         '<h2>Warehouse control — receiving &ndash; FEFO picking</h2>',
         '<p>Clean open lots - especially cold-chain items — before cutover. Visit <a href="https://docs.oracle.com/en/cloud/saas/netsuite--help/article—1.html" title="NetSuite — lot docs">Oracle docs</a>.</p>',
         '<p><strong>Scope driver</strong> - warehouse handheld count and <strong>Data quality</strong>—<em>trial migration</em>.</p>',
+        '<p><strong>Answer</strong>—SAP Business One and Answer—<strong>SAP Business One</strong> and <strong>Check</strong>--before buying.</p>',
         '<figure><img src="data:image/png;base64,AAA--BBB" alt="FEFO picking — SAP Business One – warehouse" width="1280" height="720" /></figure>',
     ].join('\n');
 
     const stripped = stripDashesInHtml(htmlWithDashes);
 
-    // Zero em/en dashes, dash entities, or spaced hyphens in visible copy or alt/title attributes
-    assert.doesNotMatch(stripped.replace(/href="[^"]*"/g, '').replace(/src="[^"]*"/g, ''), /[\u2013\u2014\u2015]|&(?:mdash|ndash);| - /i);
+    // Zero em/en dashes, dash entities, double hyphens, or spaced hyphens in visible copy or alt/title attributes
+    assert.doesNotMatch(stripped.replace(/href="[^"]*"/g, '').replace(/src="[^"]*"/g, ''), /[\u2013\u2014\u2015]|&(?:mdash|ndash);| - |--+/i);
 
     // URLs with double hyphens or special characters are untouched
     assert.match(stripped, /href="https:\/\/docs\.oracle\.com\/en\/cloud\/saas\/netsuite--help\/article—1\.html"/);
     assert.match(stripped, /src="data:image\/png;base64,AAA--BBB"/);
 
-    // Compound hyphenated words and cleaned alt/title attributes are preserved cleanly
+    // Compound hyphenated words, unspaced inline-tag borders, and cleaned alt/title attributes are preserved cleanly
     assert.match(stripped, /cold-chain items, before cutover/);
     assert.match(stripped, /alt="FEFO picking, SAP Business One, warehouse"/);
     assert.match(stripped, /title="NetSuite, lot docs"/);
     assert.match(stripped, /<strong>Scope driver<\/strong>, warehouse handheld count/);
     assert.match(stripped, /<strong>Data quality<\/strong>, <em>trial migration<\/em>/);
+    assert.match(stripped, /<p><strong>Answer<\/strong>, SAP Business One and Answer, <strong>SAP Business One<\/strong> and <strong>Check<\/strong>, before buying\.<\/p>/);
 });
 
 test('buildImageAlt and injectImagesIntoBlogHtml eliminate dashes and inline styles in astro mode while preserving wordpress mode', () => {
@@ -140,13 +152,16 @@ test('buildImageAlt and injectImagesIntoBlogHtml eliminate dashes and inline sty
     assert.equal(wpAlt0, 'Lot tracking — SAP Business One');
     assert.equal(wpAlt2NoBase, 'SAP Business One — illustration 3');
 
-    // HTML injection comparison
-    const body = '<p>Answer first.</p><h2>Lot tracking</h2><p>Details.</p>';
+    // HTML injection comparison (including H2 containing '>' passed through sanitizeAstroHtml)
+    const body = '<p>Answer first.</p><h2>Orders > 500 lines</h2><p>Details.</p>';
     const h2Matches = [...body.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
     const sectionTitles = h2Matches.map(m => m[1]);
 
-    const astroInjected = injectImagesIntoBlogHtml(body, [img], h2Matches, sectionTitles, 'SAP Business One', { outputStyle: 'astro' });
-    assert.match(astroInjected, /<figure><img src="data:image\/png;base64,AAAA" alt="Lot tracking: SAP Business One" width="1600" height="900" loading="lazy" decoding="async" \/><\/figure>/);
+    const astroInjected = sanitizeAstroHtml(
+        injectImagesIntoBlogHtml(body, [img], h2Matches, sectionTitles, 'SAP Business One', { outputStyle: 'astro' }),
+    );
+    assert.match(astroInjected, /<figure><img src="data:image\/png;base64,AAAA" alt="Orders &gt; 500 lines: SAP Business One" width="1600" height="900" loading="lazy" decoding="async" \/><\/figure>/);
+    assert.doesNotMatch(astroInjected, /Orders \/>/);
     assert.doesNotMatch(astroInjected, /style=/i);
     assert.doesNotMatch(astroInjected, /[\u2013\u2014]/);
 
@@ -226,6 +241,16 @@ test('Astro prompt enforces answer-first, natural entities (no Yoast quotas), tr
     });
     assert.equal(compliant.ok, true, JSON.stringify(compliant.flags));
     assert.deepEqual(compliant.flags, []);
+
+    // Post-check also catches HTML5 '/' and quoted-'>' attribute smuggling and Spanish socio/timeline variants
+    const smuggledCheck = checkAstroContent({
+        html: '<p/style="color:red">A</p><p title="a > b" onclick="alert(1)">B</p><p>Somos socio Gold de SAP y puedes salir en vivo en 3 semanas.</p>',
+    });
+    const smuggledCodes = new Set(smuggledCheck.flags.map(f => f.code));
+    assert.ok(smuggledCodes.has('inline_style'));
+    assert.ok(smuggledCodes.has('unsafe_html'));
+    assert.ok(smuggledCodes.has('unverified_partner_tier'));
+    assert.ok(smuggledCodes.has('timeline_promise'));
 });
 
 test('fetchAstroLinkCatalog reads GitHub API read-only with caching and filterAstroLinkCatalog filters strictly by language', async () => {

@@ -14,6 +14,7 @@ import {
     resolveOutputStyle,
     stripDashesFromText,
     stripDashesInHtml,
+    escapeHtmlAttr,
     extractAstroTitle,
     sanitizeAstroHtml,
     buildImageAlt,
@@ -899,7 +900,8 @@ function injectImagesIntoBlogHtml(htmlContent, uploadedImages, h2Matches, sectio
         if (isAstro) {
             const width = Number(image?.width) > 0 ? Number(image.width) : 1280;
             const height = Number(image?.height) > 0 ? Number(image.height) : 720;
-            return `\n<figure><img src="${image.url}" alt="${buildAlt(sectionTitle, image, index)}" width="${width}" height="${height}" loading="lazy" decoding="async" /></figure>\n`;
+            const safeAlt = escapeHtmlAttr(buildAlt(sectionTitle, image, index));
+            return `\n<figure><img src="${image.url}" alt="${safeAlt}" width="${width}" height="${height}" loading="lazy" decoding="async" /></figure>\n`;
         }
         return `\n<img src="${image.url}" alt="${buildAlt(sectionTitle, image, index)}" style="${imgStyle}" />\n`;
     };
@@ -1464,7 +1466,9 @@ ${draftForTranslation}`;
 
         // Extract H2 headings from the blog
         const h2Matches = [...htmlContent.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
-        const sectionTitles = h2Matches.map(m => m[1].replace(/<[^>]+>/g, '').trim());
+        const sectionTitles = h2Matches.map(m =>
+            (isAstro ? m[1].replace(/<\/?[a-zA-Z][^>]*>/g, '') : m[1].replace(/<[^>]+>/g, '')).trim(),
+        );
 
         let imagePrompts = [];
         if (imageCount > 0 && sectionTitles.length >= imageCount) {
@@ -1710,7 +1714,9 @@ Return ONLY a JSON array of ${imageCount} strings, nothing else. Example: ["prom
                 // Inject the same images into the Spanish HTML (positional: after each H2),
                 // with alt text built around the Spanish keyphrase.
                 const esH2Matches = [...spanishHtmlContent.matchAll(/<h2[^>]*>(.*?)<\/h2>/gi)];
-                const esSectionTitles = esH2Matches.map(m => m[1].replace(/<[^>]+>/g, '').trim());
+                const esSectionTitles = esH2Matches.map(m =>
+                    (isAstro ? m[1].replace(/<\/?[a-zA-Z][^>]*>/g, '') : m[1].replace(/<[^>]+>/g, '')).trim(),
+                );
                 spanishHtmlContent = isAstro
                     ? injectImagesIntoBlogHtml(spanishHtmlContent, uploadedImages, esH2Matches, esSectionTitles, spanishSeo.focusKeyphrase, { outputStyle })
                     : injectImagesIntoBlogHtml(spanishHtmlContent, uploadedImages, esH2Matches, esSectionTitles, spanishSeo.focusKeyphrase);

@@ -67,13 +67,13 @@ export function stripDashesFromText(input, { preserveEdgeSeparator = false } = {
     out = out.replace(/([\p{L}\p{N})\]"'])(?:[\u2014\u2015]+|--+)([\p{L}\p{N}(\["'])/gu, '$1, $2');
 
     if (!preserveEdgeSeparator) {
-        // Leading / trailing stray dashes at string boundaries
-        out = out.replace(/^[ \t]*[\u2013\u2014\u2015]+[ \t]*/g, '');
-        out = out.replace(/[ \t]*[\u2013\u2014\u2015]+[ \t]*$/g, '');
+        // Leading / trailing stray dashes or double-hyphens at string boundaries
+        out = out.replace(/^[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*/g, '');
+        out = out.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*$/g, '');
     }
 
-    // 5. Any remaining stray em/en/horizontal-bar dashes anywhere
-    out = out.replace(/[ \t]*[\u2013\u2014\u2015]+[ \t]*/g, ', ');
+    // 5. Any remaining stray em/en/horizontal-bar dashes or double-hyphens anywhere
+    out = out.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*/g, ', ');
 
     // 6. Clean up duplicate punctuation produced adjacent to existing punctuation (e.g. ":, " or ",, ")
     out = out
@@ -91,6 +91,17 @@ export function stripDashesFromText(input, { preserveEdgeSeparator = false } = {
     return out;
 }
 
+const INLINE_CLOSE_TAG_RE = /^<\/(?:strong|b|em|i|a|code|mark|u|s|small|sub|sup|abbr|cite|q|time|span)\b/i;
+const INLINE_OPEN_TAG_RE = /^<(?:strong|b|em|i|a|code|mark|u|s|small|sub|sup|abbr|cite|q|time|span)\b/i;
+
+export function escapeHtmlAttr(val) {
+    return String(val ?? '')
+        .replace(/&(?!(?:amp|lt|gt|quot|#39|#x[0-9a-f]+|#\d+);)/gi, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
 /**
  * Strip em/en dashes and spaced-hyphen punctuation across an HTML fragment:
  * cleans visible text nodes AND human-readable tag attributes (alt, title, aria-label),
@@ -98,7 +109,8 @@ export function stripDashesFromText(input, { preserveEdgeSeparator = false } = {
  */
 export function stripDashesInHtml(html) {
     if (!html) return '';
-    const tokenRe = /(<!--[\s\S]*?-->|<[^>]+>)/g;
+    // Quote-aware tag & comment splitter so '>' inside quoted attributes never splits a tag.
+    const tokenRe = /(<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:[^>"']|"[^"]*"|'[^']*')*>)/g;
     const parts = String(html).split(tokenRe);
 
     const out = parts.map((part, idx) => {
@@ -109,30 +121,57 @@ export function stripDashesInHtml(html) {
                 /\b(alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
                 (_m, attr, dq, sq) => {
                     const val = dq !== undefined ? dq : sq;
-                    const cleaned = stripDashesFromText(val).replace(/"/g, '&quot;').trim();
+                    const cleaned = escapeHtmlAttr(stripDashesFromText(val).trim());
                     return `${attr}="${cleaned}"`;
                 },
             );
         }
-        // Inter-tag sole dash (e.g. <strong>Label</strong>—<em>value</em>)
-        if (/^[ \t]*[\u2013\u2014\u2015]+[ \t]*$/.test(decodeDashEntities(part))) {
-            const prevTag = parts[idx - 1] || '';
-            const nextTag = parts[idx + 1] || '';
-            if (prevTag.startsWith('</') && nextTag.startsWith('<') && !nextTag.startsWith('</')) {
+
+        const prevTag = parts[idx - 1] || '';
+        const nextTag = parts[idx + 1] || '';
+        const afterInline = INLINE_CLOSE_TAG_RE.test(prevTag);
+        const beforeInline = INLINE_OPEN_TAG_RE.test(nextTag);
+        const decoded = decodeDashEntities(part);
+
+        // Inter-tag sole dash or double-hyphen (e.g. <strong>Label</strong>—<em>value</em> or <strong>A</strong>--<em>B</em>)
+        if (/^[ \t]*(?:[\u2013\u2014\u2015]+|--+)[ \t]*$/.test(decoded)) {
+            if (afterInline || beforeInline) {
                 return ', ';
             }
             return '';
         }
-        const hasLeadingSpace = /^[ \t]/.test(part);
-        const hasTrailingSpace = /[ \t]$/.test(part);
-        return stripDashesFromText(part, {
+
+        let textPart = decoded;
+        let prefixComma = false;
+        let suffixComma = false;
+
+        if (afterInline && /^[ \t]*(?:[\u2013\u2014\u2015]+|--+|[ \t]+-+[ \t]+)[ \t]*/.test(textPart)) {
+            textPart = textPart.replace(/^[ \t]*(?:[\u2013\u2014\u2015]+|--+|-+)[ \t]*/, '');
+            prefixComma = true;
+        }
+        if (beforeInline && /[ \t]*(?:[\u2013\u2014\u2015]+|--+|[ \t]+-+[ \t]+)[ \t]*$/.test(textPart)) {
+            textPart = textPart.replace(/[ \t]*(?:[\u2013\u2014\u2015]+|--+|-+)[ \t]*$/, '');
+            suffixComma = true;
+        }
+
+        const hasLeadingSpace = /^[ \t]/.test(textPart);
+        const hasTrailingSpace = /[ \t]$/.test(textPart);
+        let cleaned = stripDashesFromText(textPart, {
             preserveEdgeSeparator: hasLeadingSpace || hasTrailingSpace,
         });
+
+        if (prefixComma) {
+            cleaned = cleaned ? `, ${cleaned.replace(/^[ \t,]+/, '')}` : ', ';
+        }
+        if (suffixComma) {
+            cleaned = cleaned ? `${cleaned.replace(/[ \t,]+$/, '')}, ` : ', ';
+        }
+        return cleaned;
     }).join('');
 
     // Clean any ", </p>" or "<p>, " edge artifacts created across block tag boundaries
     return out
-        .replace(/(<(?:p|h[1-6]|li|blockquote|td|th)\b[^>]*>)\s*,\s+/gi, '$1')
+        .replace(/(<(?:p|h[1-6]|li|blockquote|td|th)\b(?:[^>"']|"[^"]*"|'[^']*')*>)\s*,\s+/gi, '$1')
         .replace(/\s*,\s*(<\/(?:p|h[1-6]|li|blockquote|td|th)>)/gi, '$1');
 }
 
@@ -158,13 +197,29 @@ const VOID_HTML_TAGS = new Set([
     'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
 ]);
 
+// Allowlisted semantic attributes per tag for clean Astro HTML (blocks all style,
+// on*, srcdoc, formaction, data-elementor-*, and slash/quote attribute smuggling).
+const GLOBAL_SAFE_ATTRS = new Set(['id', 'title', 'aria-label', 'lang']);
+const TAG_SAFE_ATTRS = {
+    a: new Set(['href', 'rel', 'target', ...GLOBAL_SAFE_ATTRS]),
+    img: new Set(['src', 'alt', 'width', 'height', 'loading', 'decoding', ...GLOBAL_SAFE_ATTRS]),
+    th: new Set(['colspan', 'rowspan', 'scope', 'headers', ...GLOBAL_SAFE_ATTRS]),
+    td: new Set(['colspan', 'rowspan', 'headers', ...GLOBAL_SAFE_ATTRS]),
+    ol: new Set(['start', 'reversed', 'type', ...GLOBAL_SAFE_ATTRS]),
+};
+
 function decodeHtmlAttrEntities(val) {
     return String(val || '')
         .replace(/&#x([0-9a-f]+);?/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16) || 0))
         .replace(/&#([0-9]+);?/g, (_m, dec) => String.fromCodePoint(parseInt(dec, 10) || 0))
         .replace(/&colon;/gi, ':')
         .replace(/&tab;/gi, '\t')
-        .replace(/&newline;/gi, '\n');
+        .replace(/&newline;/gi, '\n')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/&amp;/gi, '&');
 }
 
 function isUnsafeUrlValue(rawUrl) {
@@ -172,6 +227,7 @@ function isUnsafeUrlValue(rawUrl) {
         .replace(/[\x00-\x20]+/g, '')
         .toLowerCase();
     return (
+        !normalized ||
         normalized.startsWith('javascript:') ||
         normalized.startsWith('vbscript:') ||
         normalized.startsWith('data:text/html') ||
@@ -179,50 +235,98 @@ function isUnsafeUrlValue(rawUrl) {
     );
 }
 
+/**
+ * Tokenize attributes inside an HTML opening tag using HTML5 delimiter rules
+ * (both whitespace and '/' act as attribute separators outside quotes).
+ */
+function tokenizeHtmlAttributes(rawAttrs) {
+    const tokens = [];
+    const src = String(rawAttrs || '');
+    const len = src.length;
+    let i = 0;
+
+    while (i < len) {
+        // Skip whitespace and HTML5 '/' attribute separators
+        while (i < len && /[\s/]/.test(src[i])) i++;
+        if (i >= len) break;
+
+        // Read attribute name
+        const nameStart = i;
+        while (i < len && !/[\s=/'"<>]/.test(src[i])) i++;
+        if (i === nameStart) {
+            i++;
+            continue;
+        }
+        const name = src.slice(nameStart, i).toLowerCase();
+
+        // Skip whitespace before optional '='
+        while (i < len && /\s/.test(src[i])) i++;
+        let value = '';
+        let hasValue = false;
+        if (i < len && src[i] === '=') {
+            hasValue = true;
+            i++; // consume '='
+            while (i < len && /\s/.test(src[i])) i++;
+            if (i < len && (src[i] === '"' || src[i] === "'")) {
+                const quote = src[i];
+                i++;
+                const valStart = i;
+                while (i < len && src[i] !== quote) i++;
+                value = src.slice(valStart, i);
+                if (i < len && src[i] === quote) i++;
+            } else {
+                const valStart = i;
+                while (i < len && !/[\s"'>]/.test(src[i])) i++;
+                value = src.slice(valStart, i);
+            }
+        }
+        tokens.push({ name, value, hasValue });
+    }
+    return tokens;
+}
+
 function cleanTagAttributes(tagName, rawAttrs) {
     if (!rawAttrs) return '';
-    let attrs = rawAttrs
-        // Remove inline style attributes (including zero-whitespace after quotes like id="x"style="...")
-        .replace(/(?:^|\s+|(?<=["']))style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-        // Remove inline event handlers (onclick, onload, onerror, etc.)
-        .replace(/(?:^|\s+|(?<=["']))on[a-z0-9_]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-        // Remove Elementor legacy attributes/classes
-        .replace(/(?:^|\s+|(?<=["']))data-elementor-[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-        .replace(/(?:^|\s+|(?<=["']))class\s*=\s*(?:"[^"]*elementor-action[^"]*"|'[^']*elementor-action[^']*')/gi, '');
+    const lowerTag = tagName.toLowerCase();
+    const allowedSet = TAG_SAFE_ATTRS[lowerTag] || GLOBAL_SAFE_ATTRS;
+    const parsed = tokenizeHtmlAttributes(rawAttrs);
+    if (!parsed.length) return '';
 
-    // Strip any entity-obfuscated unsafe href/src attributes
-    attrs = attrs.replace(
-        /(?:^|\s+|(?<=["']))(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi,
-        (full, attrName, dq, sq, uq) => {
-            const val = dq ?? sq ?? uq ?? '';
-            if (isUnsafeUrlValue(val)) return '';
-            return full;
-        },
-    );
+    const kept = [];
+    const seen = new Set();
+    let hrefValue = null;
 
-    if (tagName.toLowerCase() === 'a') {
-        // Drop target="_blank" on internal root-relative links while keeping external links clean
-        const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-        const href = hrefMatch ? (hrefMatch[1] ?? hrefMatch[2] ?? '') : '';
-        if (href.startsWith('/')) {
-            attrs = attrs
-                .replace(/(?:^|\s+|(?<=["']))target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-                .replace(/(?:^|\s+|(?<=["']))rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, '');
+    for (const attr of parsed) {
+        if (!allowedSet.has(attr.name) || seen.has(attr.name)) continue;
+        if (attr.name === 'href' || attr.name === 'src') {
+            if (isUnsafeUrlValue(attr.value)) continue;
+            if (attr.name === 'href') hrefValue = attr.value;
         }
+        seen.add(attr.name);
+        kept.push(attr);
     }
 
-    attrs = attrs.replace(/\s+$/, '');
-    return attrs;
+    const isInternalLink = lowerTag === 'a' && typeof hrefValue === 'string' && hrefValue.trim().startsWith('/');
+    const serialized = [];
+    for (const attr of kept) {
+        if (isInternalLink && (attr.name === 'target' || attr.name === 'rel')) continue;
+        if (!attr.hasValue && attr.name === 'reversed') {
+            serialized.push(' reversed');
+        } else {
+            serialized.push(` ${attr.name}="${escapeHtmlAttr(decodeHtmlAttrEntities(attr.value))}"`);
+        }
+    }
+    return serialized.join('');
 }
 
 /**
  * Sanitize HTML for the Astro site (.article-body):
  * - Strips markdown code fences
- * - Strips <script>, <style>, <iframe>, <object>, <embed>, <form>, <input>, etc.
+ * - Strips <script>, <style>, <iframe>, <object>, <embed>, <form>, <svg>, <math>, <input>, <link>, <meta>, <base>, etc.
  * - Strips inner <h1>...</h1> (Astro PageContent renders the single visible <h1>)
  * - Unwraps wrapper <div> and presentational <span> tags
- * - Neutralizes javascript:/vbscript:/elementor-action hrefs and srcs
- * - Strips all inline style="..." and on*= event attributes
+ * - Neutralizes javascript:/vbscript:/elementor-action hrefs and srcs (including '/' and entity smuggling)
+ * - Allowlists clean semantic attributes (guaranteeing zero inline style="..." and zero on*= handlers)
  * - Strips HTML comments by default
  */
 export function sanitizeAstroHtml(input, { stripComments = true } = {}) {
@@ -235,42 +339,42 @@ export function sanitizeAstroHtml(input, { stripComments = true } = {}) {
         html = html.replace(/<!--[\s\S]*?-->/g, '');
     }
 
+    const qAttrs = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+
     // 1. Remove dangerous container tags and their entire contents
-    html = html.replace(/<(script|style|iframe|object|embed|form)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    // Catch unclosed / self-closing dangerous tags and form controls
-    html = html.replace(/<\/?(?:script|style|iframe|object|embed|form|input|button|textarea|select)\b[^>]*\/?>/gi, '');
-
-    // 2. Strip inner <h1>...</h1> completely
-    html = html.replace(/<h1\b[^>]*>[\s\S]*?<\/h1\s*>/gi, '');
-    html = html.replace(/<\/?h1\b[^>]*>/gi, '');
-
-    // 3. Unwrap dangerous links (javascript:, vbscript:, data:text/html, elementor-action)
     html = html.replace(
-        /<a\b[^>]*\bhref\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:text\/html|#*elementor-action)[^"]*"|'\s*(?:javascript:|vbscript:|data:text\/html|#*elementor-action)[^']*'|(?:\s*(?:javascript:|vbscript:|data:text\/html|#*elementor-action)[^\s>]*))[^>]*>([\s\S]*?)<\/a\s*>/gi,
-        '$1',
+        new RegExp(`<(script|style|iframe|object|embed|form|svg|math|applet|template|noscript)(?:[\\s/]${qAttrs})?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'),
+        '',
     );
-    // Drop images with dangerous src schemes
+    // Catch unclosed / self-closing dangerous tags, metadata injection tags, and form controls
     html = html.replace(
-        /<img\b[^>]*\bsrc\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:text\/html)[^"]*"|'\s*(?:javascript:|vbscript:|data:text\/html)[^']*'|(?:\s*(?:javascript:|vbscript:|data:text\/html)[^\s>]*))[^>]*\/?>/gi,
+        new RegExp(`<\\/?(?:script|style|iframe|object|embed|form|svg|math|applet|template|noscript|input|button|textarea|select|option|link|meta|base)(?:[\\s/]${qAttrs})?>`, 'gi'),
         '',
     );
 
-    // 4. Unwrap all wrapper <div> and presentational <span> tags
-    html = html.replace(/<\/?(?:div|span)\b[^>]*>/gi, '');
+    // 2. Strip inner <h1>...</h1> completely
+    html = html.replace(new RegExp(`<h1(?:[\\s/]${qAttrs})?>[\\s\\S]*?<\\/h1\\s*>`, 'gi'), '');
+    html = html.replace(new RegExp(`<\\/?h1(?:[\\s/]${qAttrs})?>`, 'gi'), '');
 
-    // 5. Clean attributes on all remaining opening / self-closing HTML tags
-    html = html.replace(/<([a-zA-Z][a-zA-Z0-9]*)\b([^>]*?)>/g, (_full, tag, rawRest) => {
-        const isVoid = VOID_HTML_TAGS.has(tag.toLowerCase());
-        const hasTrailingSlash = isVoid && /\/\s*$/.test(rawRest);
-        const attrsPart = hasTrailingSlash ? rawRest.replace(/\/\s*$/, '') : rawRest;
-        const cleanedAttrs = cleanTagAttributes(tag, attrsPart);
-        const suffix = isVoid ? ' />' : '>';
-        return `<${tag}${cleanedAttrs}${suffix}`;
-    });
+    // 3. Unwrap all wrapper <div> and presentational <span> tags
+    html = html.replace(new RegExp(`<\\/?(?:div|span)(?:[\\s/]${qAttrs})?>`, 'gi'), '');
 
-    // Unwrap any <a> tags whose unsafe href was stripped in step 5, or drop <img> without src
-    html = html.replace(/<a(?:\s+(?!href\s*=)[a-zA-Z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*>([\s\S]*?)<\/a\s*>/gi, '$1');
-    html = html.replace(/<img(?:\s+(?!src\s*=)[a-zA-Z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*\/?>/gi, '');
+    // 4. Clean attributes on all remaining opening / self-closing HTML tags (quote-aware & '/' separator-aware)
+    html = html.replace(
+        new RegExp(`<([a-zA-Z][a-zA-Z0-9]*)(${qAttrs})>`, 'g'),
+        (full, tag, rawRest) => {
+            if (rawRest && !/^[\s/]/.test(rawRest)) return full;
+            const isVoid = VOID_HTML_TAGS.has(tag.toLowerCase());
+            const attrsPart = isVoid ? rawRest.replace(/\/\s*$/, '') : rawRest;
+            const cleanedAttrs = cleanTagAttributes(tag, attrsPart);
+            const suffix = isVoid ? ' />' : '>';
+            return `<${tag}${cleanedAttrs}${suffix}`;
+        },
+    );
+
+    // 5. Unwrap any <a> tags without a valid href, and drop <img> tags without a valid src
+    html = html.replace(/<a(?:\s+(?!href=)[a-z0-9-]+="[^"]*")*\s*>([\s\S]*?)<\/a\s*>/gi, '$1');
+    html = html.replace(/<img(?:\s+(?!src=)[a-z0-9-]+="[^"]*")*\s*\/?>/gi, '');
 
     // 6. Tidy blank lines
     html = html
@@ -290,9 +394,13 @@ export function sanitizeAstroHtml(input, { stripComments = true } = {}) {
 export function buildImageAlt(sectionTitle, image, index, focusKeyphrase = '', { outputStyle = 'wordpress' } = {}) {
     const isAstro = outputStyle === 'astro';
     const rawKp = (focusKeyphrase || '').replace(/"/g, '').trim();
-    const kp = isAstro ? stripDashesFromText(rawKp).replace(/"/g, '').trim() : rawKp;
+    const kp = isAstro
+        ? stripDashesFromText(decodeHtmlAttrEntities(rawKp)).replace(/["]/g, '').trim()
+        : rawKp;
 
-    const rawBase = (sectionTitle || image?.alt || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
+    const rawBase = isAstro
+        ? decodeHtmlAttrEntities((sectionTitle || image?.alt || '').replace(/<\/?[a-zA-Z][^>]*>/g, '')).replace(/"/g, '').trim()
+        : (sectionTitle || image?.alt || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
     const base = isAstro ? stripDashesFromText(rawBase).replace(/"/g, '').trim() : rawBase;
 
     const wantKp = kp && index % 2 === 0;
@@ -545,13 +653,17 @@ ${draftForTranslation}`;
 function extractVisibleTextAndAlts(html) {
     const src = String(html || '');
     const alts = [];
-    for (const m of src.matchAll(/\b(?:alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
-        alts.push(m[1] ?? m[2] ?? '');
+    for (const m of src.matchAll(/<([a-zA-Z][a-zA-Z0-9:]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+        for (const attr of tokenizeHtmlAttributes(m[2])) {
+            if (attr.name === 'alt' || attr.name === 'title' || attr.name === 'aria-label') {
+                alts.push(decodeHtmlAttrEntities(attr.value));
+            }
+        }
     }
     const visibleText = src
         .replace(/<!--[\s\S]*?-->/g, ' ')
-        .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ');
+        .replace(/<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, ' ')
+        .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' ');
     return { visibleText, alts };
 }
 
@@ -624,7 +736,7 @@ export function checkAstroContent({
         {
             code: 'unverified_partner_tier',
             severity: 'error',
-            re: /\b(?:sap\s+)?(?:gold|platinum|silver|premier|diamond)\s+partner(?:\s+de\s+sap)?\b|\bpartner\s+(?:gold|platinum|oro|platino)(?:\s+de\s+sap)?\b|#1\s+sap\s+partner/i,
+            re: /\b(?:sap\s+)?(?:gold|platinum|silver|premier|diamond)\s+partner(?:\s+de\s+sap)?\b|\b(?:partner|socio)\s+(?:gold|platinum|oro|platino)(?:\s+de\s+sap)?\b|#1\s+(?:sap\s+)?(?:partner|socio)/i,
             message: 'Contains an unverified SAP partner tier or ranking claim.',
         },
         {
@@ -636,7 +748,7 @@ export function checkAstroContent({
         {
             code: 'timeline_promise',
             severity: 'warning',
-            re: /\b(?:go[\s-]live|implement(?:ed|ation)?|launch(?:ed)?|deploy(?:ed)?|up and running|listo|implementar(?:se)?|implementaci[oó]n|salida en vivo)\s+(?:in(?:\s+just|\s+under|\s+as\s+little\s+as)?|within|under|en(?:\s+solo|\s+menos\s+de)?)\s+\d+(?:\s*(?:-|to|a)\s*\d+)?\s*(?:days?|weeks?|months?|business days?|d[ií]as?|semanas?|meses?)\b/i,
+            re: /\b(?:go[\s-]live|implement(?:ed|ation)?|launch(?:ed)?|deploy(?:ed)?|up and running|listo|implementar(?:se)?|implementaci[oó]n|salir en vivo|salida en vivo)\s+(?:(?:takes?|tarda|dura)\s+(?:only\s+|just\s+|solo\s+)?|in(?:\s+just|\s+under|\s+as\s+little\s+as)?|within|under|en(?:\s+solo|\s+menos\s+de)?)\s*\d+(?:\s*(?:-|to|a)\s*\d+)?\s*(?:days?|weeks?|months?|business days?|d[ií]as?|semanas?|meses?)\b/i,
             message: 'Contains a fixed implementation duration claim; verify qualification or explain schedule drivers instead.',
         },
         {
@@ -660,19 +772,40 @@ export function checkAstroContent({
         }
     }
 
-    // 3. Astro HTML contract checks
+    // 3. Astro HTML contract checks (quote-aware & HTML5 '/' attribute-separator aware)
     const htmlStr = String(html || '');
-    const tagsOnly = (htmlStr.match(/<[a-zA-Z][^>]*>/g) || []).join(' ');
-    if (/(?:\s|["'])style\s*=/i.test(tagsOnly)) {
-        addFlag('inline_style', 'HTML contains inline style="..." attributes blocked by Astro CSP.', tagsOnly.match(/[^<]*(?:\s|["'])style\s*=[^>]+/i)?.[0] || 'style=', 'error');
+    let hasInlineStyle = false;
+    let inlineStyleSample = 'style=';
+    let hasUnsafeAttrOrTag = /<\/?(?:script|iframe|form|input|style|object|embed|svg|math|applet|template|noscript|button|textarea|select|link|meta|base)(?:[\s/>]|$)/i.test(htmlStr);
+
+    for (const m of htmlStr.matchAll(/<([a-zA-Z][a-zA-Z0-9:]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
+        const rawRest = m[2] || '';
+        if (rawRest && !/^[\s/]/.test(rawRest)) continue;
+        for (const attr of tokenizeHtmlAttributes(rawRest)) {
+            if (attr.name === 'style') {
+                hasInlineStyle = true;
+                inlineStyleSample = m[0];
+            } else if (
+                attr.name.startsWith('on') ||
+                attr.name === 'srcdoc' ||
+                attr.name === 'formaction' ||
+                ((attr.name === 'href' || attr.name === 'src') && isUnsafeUrlValue(attr.value))
+            ) {
+                hasUnsafeAttrOrTag = true;
+            }
+        }
     }
-    if (/<h1\b/i.test(htmlStr)) {
+
+    if (hasInlineStyle) {
+        addFlag('inline_style', 'HTML contains inline style="..." attributes blocked by Astro CSP.', inlineStyleSample, 'error');
+    }
+    if (/<h1(?:[\s/>]|$)/i.test(htmlStr)) {
         addFlag('inner_h1', 'HTML body contains an inner <h1> tag (duplicates Astro page header H1).', '<h1>', 'error');
     }
-    if (/<div\b/i.test(htmlStr)) {
+    if (/<div(?:[\s/>]|$)/i.test(htmlStr)) {
         addFlag('wrapper_div', 'HTML body contains wrapper <div> tags.', '<div>', 'error');
     }
-    if (/<(?:script|iframe|form|input|style|object|embed)\b/i.test(htmlStr) || /(?:\s|["'])on[a-z0-9_]+\s*=/i.test(tagsOnly) || /href\s*=\s*["']?\s*javascript:/i.test(tagsOnly)) {
+    if (hasUnsafeAttrOrTag) {
         addFlag('unsafe_html', 'HTML body contains disallowed active tags, scripts, or event handlers.', 'unsafe_html', 'error');
     }
 
